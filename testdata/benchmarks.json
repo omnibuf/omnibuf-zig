@@ -1,0 +1,163 @@
+{
+  "language": "zig",
+  "runtime": "Zig 0.17.1 (ReleaseFast)",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M1 Pro",
+  "workload": "PeerUpdate",
+  "categories": [
+    {
+      "id": "encode",
+      "title": "Full Message Encode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 108,
+          "opsPerSec": 9288651,
+          "wireBytes": 366,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 288,
+          "opsPerSec": 3472195,
+          "wireBytes": 341
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 1166,
+          "opsPerSec": 857302,
+          "wireBytes": 824
+        }
+      ]
+    },
+    {
+      "id": "decode",
+      "title": "Full Message Decode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 124,
+          "opsPerSec": 8080469,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 190,
+          "opsPerSec": 5263619
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 2406,
+          "opsPerSec": 415582
+        }
+      ]
+    },
+    {
+      "id": "lookup_city",
+      "title": "Read a Single Nested Field",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 44,
+          "opsPerSec": 22717387,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 188,
+          "opsPerSec": 5316590
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 2404,
+          "opsPerSec": 415900
+        }
+      ]
+    },
+    {
+      "id": "mutate_sequence",
+      "title": "Selective Single-Field Mutation",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 81,
+          "opsPerSec": 12281562,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 488,
+          "opsPerSec": 2047368
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 3634,
+          "opsPerSec": 275215
+        }
+      ]
+    },
+    {
+      "id": "encode_nested_shift",
+      "title": "Large Embedded Message Encode",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 1233,
+          "opsPerSec": 811259,
+          "wireBytes": 39256,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 1972,
+          "opsPerSec": 507017,
+          "wireBytes": 39227
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 28617,
+          "opsPerSec": 34944,
+          "wireBytes": 39702
+        }
+      ]
+    },
+    {
+      "id": "mutate_embedded_grow",
+      "title": "Embedded Message Growth",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Zig Comptime)",
+          "nsPerOp": 653,
+          "opsPerSec": 1531196,
+          "wireBytes": 21935,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 2330,
+          "opsPerSec": 429175,
+          "wireBytes": 21923
+        },
+        {
+          "name": "JSON (std.json)",
+          "nsPerOp": 27122,
+          "opsPerSec": 36870,
+          "wireBytes": 23935
+        }
+      ]
+    }
+  ]
+}

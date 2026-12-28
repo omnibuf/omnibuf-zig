@@ -1,0 +1,115 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Full Zig CI, Conformance & Tarball Gate
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Install conformance-runner
+        run: |
+          mise use -g go@1.27
+          GOBIN="$HOME/.local/bin" mise exec -- go install github.com/omnibuf/omnibuf-go/cmd/conformance-runner@v0.2.17
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run full CI suite
+        run: just ci
+
+      - name: Verify tarball packaging and consumer import
+        run: just pack-tarball
+
+  verify-cross:
+    name: ReleaseFast Tests (${{ matrix.os_label }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os_label: linux-amd64
+          - runner: ubuntu-24.04-arm
+            os_label: linux-arm64
+          - runner: macos-latest
+            os_label: darwin-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Run ReleaseFast test suite
+        run: zig build test -Doptimize=ReleaseFast --summary all
+
+  release:
+    name: Publish GitHub Release
+    needs: verify-cross
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install tools via mise
+        uses: jdx/mise-action@v5
+        with:
+          install: true
+
+      - name: Package release tarball and generate checksums
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          VERSION="$VERSION" just pack-tarball
+          (cd dist && sha256sum "omnibuf-zig-${VERSION}.tar.gz" > checksums.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          PKG_HASH="$(zig fetch "dist/omnibuf-zig-${VERSION}.tar.gz")"
+          NOTES="$(cat <<EOF
+          ## Install with Zig Package Manager
+
+          \`\`\`bash
+          zig fetch --save https://github.com/omnibuf/omnibuf-zig/archive/refs/tags/${TAG}.tar.gz
+          \`\`\`
+
+          Or fetch the pre-trimmed release tarball directly:
+
+          \`\`\`bash
+          zig fetch --save https://github.com/omnibuf/omnibuf-zig/releases/download/${TAG}/omnibuf-zig-${VERSION}.tar.gz
+          \`\`\`
+
+          - Zig package hash: \`${PKG_HASH}\`
+          - Minimum Zig version: \`0.17.1\`
+          EOF
+          )"
+          if gh release view "$TAG" -R omnibuf/omnibuf-zig >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R omnibuf/omnibuf-zig
+            gh release edit "$TAG" --notes "$NOTES" -R omnibuf/omnibuf-zig
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --notes "$NOTES" -R omnibuf/omnibuf-zig
+          fi
