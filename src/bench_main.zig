@@ -621,7 +621,7 @@ fn detectCpuModel(allocator: Allocator, io: Io) []const u8 {
         allocator.free(res.stdout);
         return "Apple Silicon";
     }
-    return @tagName(builtin.cpu.model.name);
+    return builtin.cpu.model.name;
 }
 
 fn formatBenchmarksJson(
