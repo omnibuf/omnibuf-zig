@@ -1,4 +1,4 @@
-//! OmniBuf Wire Specification v1 DRAFT-1 primitives, TZCNT prefix-varints,
+//! OmniBuf Wire Specification v1 primitives, TZCNT prefix-varints,
 //! strict UTF-8 validation, container header parsing, structural validation,
 //! and Field #0 (`omnibuf.v1.SchemaMeta`) handling.
 

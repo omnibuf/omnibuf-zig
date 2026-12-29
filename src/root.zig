@@ -1,4 +1,4 @@
-//! Pure Zig implementation of OmniBuf Wire Specification v1 DRAFT-1.
+//! Pure Zig implementation of OmniBuf Wire Specification v1.
 //!
 //! Provides TZCNT prefix-varints, single-pass encoding with container length backpatching,
 //! strict streaming decoding, comptime struct reflection codecs, zero-copy `Opaque` views

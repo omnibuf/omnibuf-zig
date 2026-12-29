@@ -1,4 +1,4 @@
-//! Comprehensive unit test suite covering OmniBuf Wire Specification v1 DRAFT-1
+//! Comprehensive unit test suite covering OmniBuf Wire Specification v1
 //! invariants, containers, comptime structs, Opaque splicing, and blind JSON decoding.
 
 const std = @import("std");

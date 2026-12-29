@@ -1,4 +1,4 @@
-//! Comptime struct reflection codec for OmniBuf Wire Specification v1 DRAFT-1.
+//! Comptime struct reflection codec for OmniBuf Wire Specification v1.
 //!
 //! Inspects `pub const omnibuf_fields` (or falls back to 1-based field order) at
 //! compile time to generate:
