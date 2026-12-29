@@ -723,8 +723,8 @@ pub const SchemaMeta = struct {
         while (fit.next()) |entry| {
             const k = entry.key_ptr.*;
             const v = entry.value_ptr.*;
-            entry.value_ptr.* = "";
             const gop = try self.fields.getOrPut(allocator, k);
+            entry.value_ptr.* = "";
             if (gop.found_existing and gop.value_ptr.*.len > 0) {
                 allocator.free(gop.value_ptr.*);
             }
@@ -739,10 +739,12 @@ pub const SchemaMeta = struct {
             const child = entry.value_ptr.*;
             if (self.children.get(k)) |existing| {
                 try existing.mergeFrom(allocator, child);
+                next.children.removeByPtr(entry.key_ptr);
                 child.deinit(allocator);
                 allocator.destroy(child);
             } else {
                 try self.children.put(allocator, k, child);
+                next.children.removeByPtr(entry.key_ptr);
             }
         }
         next.children.deinit(allocator);
@@ -913,8 +915,9 @@ pub fn decodeSchemaMeta(
                 if (tag.wire_type != WIRE_STRING) return error.InvalidField0;
                 const s = try readStrSlice(data, pos);
                 try chargeAlloc(rem_alloc, s.slice.len);
+                const duped = if (s.slice.len > 0) try allocator.dupe(u8, s.slice) else "";
                 if (meta.type_name.len > 0) allocator.free(meta.type_name);
-                meta.type_name = if (s.slice.len > 0) try allocator.dupe(u8, s.slice) else "";
+                meta.type_name = duped;
                 pos = s.next_pos;
             },
             2 => {
@@ -990,10 +993,12 @@ pub fn decodeSchemaMeta(
                     const child = entry.value_ptr.*;
                     if (meta.children.get(key)) |existing| {
                         try existing.mergeFrom(allocator, child);
+                        map_children.removeByPtr(entry.key_ptr);
                         child.deinit(allocator);
                         allocator.destroy(child);
                     } else {
                         try meta.children.put(allocator, key, child);
+                        map_children.removeByPtr(entry.key_ptr);
                     }
                 }
                 map_children.clearRetainingCapacity();
@@ -1115,4 +1120,86 @@ test "container header invariants and trailing bytes" {
     try testing.expect(parseMapHeader(&.{ WIRE_STRING, WIRE_BOOL_TRUE, 0x01 }) == null);
     // Empty map with trailing byte -> rejected
     try testing.expect(parseMapHeader(&.{ WIRE_STRING, WIRE_UINT, 0x01, 0x00 }) == null);
+}
+
+test "SchemaMeta.mergeFrom and decodeSchemaMeta are OOM-safe without double-free" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    // Build a binary SchemaMeta packet containing two Field #3 child map blocks
+    // with both overlapping and distinct child keys.
+    var m1: SchemaMeta = .{};
+    defer m1.deinit(gpa);
+    m1.type_name = try gpa.dupe(u8, "RootA");
+    try m1.fields.put(gpa, 1, try gpa.dupe(u8, "alpha"));
+    try m1.fields.put(gpa, 2, try gpa.dupe(u8, "beta"));
+    const c1 = try gpa.create(SchemaMeta);
+    c1.* = .{};
+    c1.type_name = try gpa.dupe(u8, "Child1");
+    try c1.fields.put(gpa, 1, try gpa.dupe(u8, "x"));
+    try m1.children.put(gpa, 10, c1);
+
+    var m2: SchemaMeta = .{};
+    defer m2.deinit(gpa);
+    m2.type_name = try gpa.dupe(u8, "RootB");
+    try m2.fields.put(gpa, 2, try gpa.dupe(u8, "beta2"));
+    try m2.fields.put(gpa, 3, try gpa.dupe(u8, "gamma"));
+    const c2a = try gpa.create(SchemaMeta);
+    c2a.* = .{};
+    c2a.type_name = try gpa.dupe(u8, "Child1Merged");
+    try c2a.fields.put(gpa, 2, try gpa.dupe(u8, "y"));
+    try m2.children.put(gpa, 10, c2a);
+    const c2b = try gpa.create(SchemaMeta);
+    c2b.* = .{};
+    c2b.type_name = try gpa.dupe(u8, "Child2");
+    try c2b.fields.put(gpa, 1, try gpa.dupe(u8, "z"));
+    try m2.children.put(gpa, 20, c2b);
+
+    var pkt1: std.ArrayList(u8) = .empty;
+    defer pkt1.deinit(gpa);
+    try m1.appendBody(gpa, &pkt1, 1);
+
+    var pkt2: std.ArrayList(u8) = .empty;
+    defer pkt2.deinit(gpa);
+    try m2.appendBody(gpa, &pkt2, 1);
+
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(gpa);
+    try combined.appendSlice(gpa, pkt1.items);
+    try combined.appendSlice(gpa, pkt2.items);
+
+    // 1. OOM sweep over decodeSchemaMeta (exercises Field #2, Field #3 map_children merge, and nested mergeFrom).
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var rem: usize = std.math.maxInt(usize);
+        if (decodeSchemaMeta(fa.allocator(), combined.items, 1, MAX_NESTING_DEPTH, &rem)) |decoded_val| {
+            var decoded = decoded_val;
+            decoded.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // 2. OOM sweep directly over SchemaMeta.mergeFrom.
+    var merge_fail: usize = 0;
+    while (merge_fail < 256) : (merge_fail += 1) {
+        var dst = try m1.clone(gpa);
+        defer {
+            dst.deinit(gpa);
+            gpa.destroy(dst);
+        }
+        var src = try m2.clone(gpa);
+        defer {
+            src.deinit(gpa);
+            gpa.destroy(src);
+        }
+        var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = merge_fail });
+        if (dst.mergeFrom(fa.allocator(), src)) |_| {
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

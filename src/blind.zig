@@ -64,15 +64,14 @@ pub const BlindObject = struct {
 
     /// Inserts `val` under `key` (duping `key` only when new, freeing any previous value).
     pub fn putOwned(self: *BlindObject, allocator: Allocator, key: []const u8, val: BlindValue) Allocator.Error!void {
-        const gop = try self.map.getOrPut(allocator, key);
-        if (gop.found_existing) {
-            gop.value_ptr.deinit(allocator);
-            gop.value_ptr.* = val;
-        } else {
-            const owned_key = if (key.len > 0) try allocator.dupe(u8, key) else "";
-            gop.key_ptr.* = owned_key;
-            gop.value_ptr.* = val;
+        if (self.map.getPtr(key)) |existing| {
+            existing.deinit(allocator);
+            existing.* = val;
+            return;
         }
+        const owned_key = if (key.len > 0) try allocator.dupe(u8, key) else "";
+        errdefer if (owned_key.len > 0) allocator.free(owned_key);
+        try self.map.putNoClobber(allocator, owned_key, val);
     }
 };
 
@@ -143,6 +142,7 @@ const BlindShape = struct {
         if (self.elem) |e| {
             e.deinit(allocator);
             allocator.destroy(e);
+            self.elem = null;
         }
     }
 
@@ -181,7 +181,8 @@ fn unifyShapes(allocator: Allocator, a_opt: ?*const BlindShape, b_opt: ?*const B
     if (a.elem == null and b.elem == null) {
         return .{ .wt = a.wt, .key_wt = a.key_wt, .any_map = false, .elem = null };
     }
-    const unified = (try unifyShapes(allocator, a.elem, b.elem)) orelse return null;
+    var unified = (try unifyShapes(allocator, a.elem, b.elem)) orelse return null;
+    errdefer unified.deinit(allocator);
     const ep = try allocator.create(BlindShape);
     ep.* = unified;
     return .{ .wt = a.wt, .key_wt = a.key_wt, .any_map = false, .elem = ep };
@@ -474,15 +475,17 @@ fn decodeBlindInner(
         const canonical_name = owners.getKey(name).?;
 
         // Enforce wire shape consistency across repeated occurrences of the same field.
-        var shape = try parseBlindFieldShape(allocator, data, pos, tag.wire_type, depth, budget.max_depth);
-        errdefer shape.deinit(allocator);
-        if (shapes.getPtr(tag.field_num)) |prev_shape| {
-            const unified = (try unifyShapes(allocator, prev_shape, &shape)) orelse return error.ShapeMismatch;
-            shape.deinit(allocator);
-            prev_shape.deinit(allocator);
-            prev_shape.* = unified;
-        } else {
-            try shapes.put(allocator, tag.field_num, shape);
+        {
+            var shape = try parseBlindFieldShape(allocator, data, pos, tag.wire_type, depth, budget.max_depth);
+            errdefer shape.deinit(allocator);
+            if (shapes.getPtr(tag.field_num)) |prev_shape| {
+                const unified = (try unifyShapes(allocator, prev_shape, &shape)) orelse return error.ShapeMismatch;
+                shape.deinit(allocator);
+                prev_shape.deinit(allocator);
+                prev_shape.* = unified;
+            } else {
+                try shapes.put(allocator, tag.field_num, shape);
+            }
         }
 
         switch (tag.wire_type) {
@@ -579,15 +582,19 @@ fn decodeBlindInner(
                 defer child_layers.deinit(allocator);
                 try resolveChildLayers(allocator, active_schema, tag.field_num, &child_layers);
 
-                const gop = try out.map.getOrPut(allocator, canonical_name);
-                if (!gop.found_existing) {
+                const arr_ptr = if (out.map.getPtr(canonical_name)) |existing| blk: {
+                    if (existing.* != .array_val) return error.ShapeMismatch;
+                    break :blk &existing.array_val;
+                } else blk: {
                     const owned_key = if (canonical_name.len > 0) try allocator.dupe(u8, canonical_name) else "";
+                    errdefer if (owned_key.len > 0) allocator.free(owned_key);
+                    const gop = try out.map.getOrPut(allocator, owned_key);
+                    std.debug.assert(!gop.found_existing);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = .{ .array_val = .empty };
-                } else if (gop.value_ptr.* != .array_val) {
-                    return error.ShapeMismatch;
-                }
-                try decodeArrayBlind(allocator, &gop.value_ptr.array_val, ares.slice, child_layers.items, depth + 1, budget);
+                    break :blk &gop.value_ptr.array_val;
+                };
+                try decodeArrayBlind(allocator, arr_ptr, ares.slice, child_layers.items, depth + 1, budget);
                 pos = ares.next_pos;
             },
             wire.WIRE_MAP => {
@@ -597,15 +604,19 @@ fn decodeBlindInner(
                 defer child_layers.deinit(allocator);
                 try resolveChildLayers(allocator, active_schema, tag.field_num, &child_layers);
 
-                const gop = try out.map.getOrPut(allocator, canonical_name);
-                if (!gop.found_existing) {
+                const obj_ptr = if (out.map.getPtr(canonical_name)) |existing| blk: {
+                    if (existing.* != .object_val) return error.ShapeMismatch;
+                    break :blk &existing.object_val;
+                } else blk: {
                     const owned_key = if (canonical_name.len > 0) try allocator.dupe(u8, canonical_name) else "";
+                    errdefer if (owned_key.len > 0) allocator.free(owned_key);
+                    const gop = try out.map.getOrPut(allocator, owned_key);
+                    std.debug.assert(!gop.found_existing);
                     gop.key_ptr.* = owned_key;
                     gop.value_ptr.* = .{ .object_val = .{} };
-                } else if (gop.value_ptr.* != .object_val) {
-                    return error.ShapeMismatch;
-                }
-                try decodeMapBodyBlind(allocator, &gop.value_ptr.object_val, mres.slice, child_layers.items, depth + 1, budget);
+                    break :blk &gop.value_ptr.object_val;
+                };
+                try decodeMapBodyBlind(allocator, obj_ptr, mres.slice, child_layers.items, depth + 1, budget);
                 pos = mres.next_pos;
             },
             wire.WIRE_EXTENDED => {
@@ -668,7 +679,8 @@ fn decodeArrayBlind(
                 p = nested.next_pos;
             },
             else => {
-                const vres = try decodeContainerValBlind(allocator, body, p, hdr.elem_type, child_layers, depth, budget);
+                var vres = try decodeContainerValBlind(allocator, body, p, hdr.elem_type, child_layers, depth, budget);
+                errdefer vres.val.deinit(allocator);
                 try dst.append(allocator, vres.val);
                 p = vres.next_pos;
             },
@@ -1092,4 +1104,43 @@ test "blind decode resolves trailing Field #0 and canonical floats" {
         "{\"asn\":64512,\"city\":\"Frankfurt\",\"neg_zero\":-0,\"raw\":\"aGk=\",\"small\":0.00001}",
         js,
     );
+}
+
+test "BlindObject and decodeBlind are OOM-safe without uninitialized map entries" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const encoder_mod = @import("encoder.zig");
+
+    var enc = encoder_mod.Encoder.init(gpa);
+    defer enc.deinit();
+    try enc.writeUint(1, 42);
+    try enc.writeString(2, "hello");
+    try enc.writeTag(3, wire.WIRE_ARRAY);
+    const arr_len_pos = enc.buf.items.len;
+    try enc.buf.appendSlice(gpa, &.{ 0, 0, wire.WIRE_UINT });
+    try enc.writeVarint(2);
+    try enc.writeVarint(10);
+    try enc.writeVarint(20);
+    try wire.backpatchContainerLen(gpa, &enc.buf, arr_len_pos);
+
+    try enc.writeTag(4, wire.WIRE_MAP);
+    const map_len_pos = enc.buf.items.len;
+    try enc.buf.appendSlice(gpa, &.{ 0, 0, wire.WIRE_STRING, wire.WIRE_UINT });
+    try enc.writeVarint(1);
+    try enc.writeVarint(3);
+    try enc.writeRaw("key");
+    try enc.writeVarint(99);
+    try wire.backpatchContainerLen(gpa, &enc.buf, map_len_pos);
+
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        if (decodeBlind(fa.allocator(), enc.bytes())) |obj_val| {
+            var obj = obj_val;
+            obj.deinit(fa.allocator());
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }

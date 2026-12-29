@@ -248,6 +248,23 @@ fn fieldDefaultVal(comptime FT: type, comptime fattr: anytype) FT {
     return defaultInit(FT);
 }
 
+inline fn castFixedInt(comptime Dst: type, v: anytype) Dst {
+    const Src = @TypeOf(v);
+    const dst_info = @typeInfo(Dst).int;
+    const src_bits = @typeInfo(Src).int.bits;
+    const SameSignSrc = comptime switch (src_bits) {
+        32 => if (dst_info.signedness == .signed) i32 else u32,
+        64 => if (dst_info.signedness == .signed) i64 else u64,
+        else => @compileError("unexpected fixed wire width"),
+    };
+    const sv: SameSignSrc = @bitCast(v);
+    if (dst_info.bits <= src_bits) {
+        return @truncate(sv);
+    } else {
+        return @intCast(sv);
+    }
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -412,7 +429,9 @@ pub fn unmarshalBorrowedLeakyWithOptions(allocator: Allocator, comptime T: type,
             if (0 > budget.max_depth) return error.DepthLimitExceeded;
             if (tryDecodeFlatBorrowed(T, &result, data)) return result;
         } else {
+            const saved_budget = budget;
             if (try tryDecodeCanonicalBorrowedSlab(allocator, T, &result, data, 0, &budget)) return result;
+            budget = saved_budget;
         }
     }
     try decodeStructBodySlow(allocator, T, &result, data, 0, false, &budget, false);
@@ -1897,12 +1916,12 @@ fn tryDecodeCanonicalFast(
                         },
                         wire.WIRE_FIXED32 => {
                             if (data.len - vpos < 4) return false;
-                            @field(staged, fname) = @intCast(mem.readInt(u32, data[vpos..][0..4], .little));
+                            @field(staged, fname) = castFixedInt(BaseT, mem.readInt(u32, data[vpos..][0..4], .little));
                             pos = vpos + 4;
                         },
                         wire.WIRE_SFIXED32 => {
                             if (data.len - vpos < 4) return false;
-                            @field(staged, fname) = @intCast(mem.readInt(i32, data[vpos..][0..4], .little));
+                            @field(staged, fname) = castFixedInt(BaseT, mem.readInt(i32, data[vpos..][0..4], .little));
                             pos = vpos + 4;
                         },
                         wire.WIRE_FLOAT32 => {
@@ -1912,12 +1931,12 @@ fn tryDecodeCanonicalFast(
                         },
                         wire.WIRE_FIXED64 => {
                             if (data.len - vpos < 8) return false;
-                            @field(staged, fname) = @intCast(mem.readInt(u64, data[vpos..][0..8], .little));
+                            @field(staged, fname) = castFixedInt(BaseT, mem.readInt(u64, data[vpos..][0..8], .little));
                             pos = vpos + 8;
                         },
                         wire.WIRE_SFIXED64 => {
                             if (data.len - vpos < 8) return false;
-                            @field(staged, fname) = @intCast(mem.readInt(i64, data[vpos..][0..8], .little));
+                            @field(staged, fname) = castFixedInt(BaseT, mem.readInt(i64, data[vpos..][0..8], .little));
                             pos = vpos + 8;
                         },
                         wire.WIRE_FLOAT64 => {
@@ -2261,12 +2280,12 @@ inline fn tryDecodeFlatBorrowedAcc(comptime T: type, dst: *T, data: []const u8, 
                         },
                         wire.WIRE_FIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_SFIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_FLOAT32 => {
@@ -2276,12 +2295,12 @@ inline fn tryDecodeFlatBorrowedAcc(comptime T: type, dst: *T, data: []const u8, 
                         },
                         wire.WIRE_FIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_SFIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_FLOAT64 => {
@@ -2329,20 +2348,15 @@ fn tryDecodeCanonicalBorrowed(
         return true;
     }
 
-    // Zero only heap-owning slice/submsg fields upfront so cleanup on fallback/error is always safe.
-    inline for (info.field_names, info.field_types) |fname, FT| {
-        const is_opt = @typeInfo(FT) == .optional;
-        const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
-        if (comptime ((isSliceType(BaseT) and !isByteSlice(BaseT)) or
-            (isMessageStruct(BaseT) and needsElemDeinit(BaseT, false))))
-        {
-            @field(dst.*, fname) = if (is_opt) null else defaultInit(BaseT);
-        }
-    }
-
-    var allocated = false;
+    var allocated_mask: u32 = 0;
     var committed = false;
-    defer if (!committed and allocated) deinitValue(allocator, T, dst, false);
+    defer if (!committed and allocated_mask != 0) {
+        inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
+            if ((allocated_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                deinitValue(allocator, FT, &@field(dst.*, fname), false);
+            }
+        }
+    };
 
     var ascii_acc: simd.AsciiAcc = .{};
     var p: [*]const u8 = data.ptr;
@@ -2389,13 +2403,15 @@ fn tryDecodeCanonicalBorrowed(
                             }
                         }
                     } else {
-                        allocated = true;
                         if (is_opt) {
                             var child: BaseT = undefined;
                             try decodeStructBody(allocator, BaseT, &child, res.slice, depth + 1, false, budget, false);
                             @field(dst.*, fname) = child;
                         } else {
                             try decodeStructBody(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
+                        }
+                        if (comptime needsElemDeinit(BaseT, false)) {
+                            allocated_mask |= (@as(u32, 1) << @intCast(idx));
                         }
                     }
                     p = res.next;
@@ -2423,26 +2439,26 @@ fn tryDecodeCanonicalBorrowed(
                     const Elem = @typeInfo(BaseT).pointer.child;
                     const exp_elem_wt = comptime elemWireType(Elem, meta.wire_override);
                     const abody = res.slice;
-                    if (abody[0] != exp_elem_wt) return error.WireTypeMismatch;
+                    const hdr = wire.parseArrayHeader(abody) orelse return error.InvalidArrayHeader;
+                    if (hdr.elem_type != exp_elem_wt) return error.WireTypeMismatch;
                     const a_end = abody.ptr + abody.len;
-                    const cvr = readVarintPtr(abody.ptr + 1, a_end) orelse return error.InvalidArrayHeader;
-                    if (cvr.value > std.math.maxInt(usize)) return error.ElementLimitExceeded;
-                    const count: usize = @intCast(cvr.value);
-                    const ap_start = abody.ptr + 1 + cvr.len;
+                    const ap_start = abody.ptr + hdr.payload_offset;
                     const decoded_slice = try decodeSliceBorrowedDirect(
                         allocator,
                         Elem,
                         meta.wire_override,
                         ap_start,
                         a_end,
-                        count,
+                        hdr.count,
                         depth + 1,
                         budget,
                         &ascii_acc,
                     );
-                    if (decoded_slice.len > 0) allocated = true;
+                    if (decoded_slice.len > 0) allocated_mask |= (@as(u32, 1) << @intCast(idx));
                     @field(dst.*, fname) = decoded_slice;
                     p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
                 }
             } else {
                 const wt = comptime scalarWireType(BaseT, meta.wire_override);
@@ -2462,12 +2478,12 @@ fn tryDecodeCanonicalBorrowed(
                         },
                         wire.WIRE_FIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_SFIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_FLOAT32 => {
@@ -2477,12 +2493,12 @@ fn tryDecodeCanonicalBorrowed(
                         },
                         wire.WIRE_FIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_SFIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_FLOAT64 => {
@@ -2562,6 +2578,15 @@ fn tryDecodeCanonicalBorrowedSlab(
 
     var spans: [num_slices]SliceSpan = undefined;
     var present_mask: u32 = 0;
+    var submsg_alloc_mask: u32 = 0;
+    var committed = false;
+    defer if (!committed and submsg_alloc_mask != 0) {
+        inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
+            if ((submsg_alloc_mask & (@as(u32, 1) << @intCast(idx))) != 0) {
+                deinitValue(allocator, FT, &@field(dst.*, fname), false);
+            }
+        }
+    };
     var slab_bytes: usize = 0;
     var ascii_acc: simd.AsciiAcc = .{};
     var p: [*]const u8 = data.ptr;
@@ -2585,26 +2610,31 @@ fn tryDecodeCanonicalBorrowedSlab(
                 const Elem = @typeInfo(BaseT).pointer.child;
                 const exp_elem_wt = comptime elemWireType(Elem, meta.wire_override);
                 const abody = res.slice;
-                if (abody[0] != exp_elem_wt) return error.WireTypeMismatch;
+                const hdr = wire.parseArrayHeader(abody) orelse return error.InvalidArrayHeader;
+                if (hdr.elem_type != exp_elem_wt) return error.WireTypeMismatch;
+                const count = hdr.count;
                 const a_end = abody.ptr + abody.len;
-                const cvr = readVarintPtr(abody.ptr + 1, a_end) orelse return error.InvalidArrayHeader;
-                if (cvr.value > std.math.maxInt(usize)) return error.ElementLimitExceeded;
-                const count: usize = @intCast(cvr.value);
-                const ap_start = abody.ptr + 1 + cvr.len;
+                const ap_start = abody.ptr + hdr.payload_offset;
                 try budget.addElements(count);
                 if (count == 0) {
                     if (ap_start != a_end) return error.TrailingBytes;
                     @field(dst.*, fname) = &.{};
                 } else {
-                    slab_bytes = mem.alignForward(usize, slab_bytes, @alignOf(Elem));
-                    const bytes = count *| @sizeOf(Elem);
+                    if (comptime (isByteSlice(Elem) and meta.wire_override != .bytes)) {
+                        ascii_acc.add(ap_start[0 .. @intFromPtr(a_end) - @intFromPtr(ap_start)]);
+                    }
+                    const elem_align: usize = @alignOf(Elem);
+                    const align_mask: usize = elem_align - 1;
+                    const aligned_slab = (std.math.add(usize, slab_bytes, align_mask) catch return error.AllocLimitExceeded) & ~align_mask;
+                    const bytes = std.math.mul(usize, count, @sizeOf(Elem)) catch return error.AllocLimitExceeded;
+                    const next_slab = std.math.add(usize, aligned_slab, bytes) catch return error.AllocLimitExceeded;
                     spans[s_idx] = .{
                         .ap_start = ap_start,
                         .ap_end = a_end,
                         .count = count,
-                        .offset = slab_bytes,
+                        .offset = aligned_slab,
                     };
-                    slab_bytes +|= bytes;
+                    slab_bytes = next_slab;
                     present_mask |= (@as(u32, 1) << @intCast(s_idx));
                 }
                 p = res.next;
@@ -2652,6 +2682,9 @@ fn tryDecodeCanonicalBorrowedSlab(
                         } else {
                             try decodeStructBody(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
                         }
+                        if (comptime needsElemDeinit(BaseT, false)) {
+                            submsg_alloc_mask |= (@as(u32, 1) << @intCast(idx));
+                        }
                     }
                     p = res.next;
                 } else {
@@ -2688,12 +2721,12 @@ fn tryDecodeCanonicalBorrowedSlab(
                         },
                         wire.WIRE_FIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_SFIXED32 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i32, vp[0..4], .little));
                             p = vp + 4;
                         },
                         wire.WIRE_FLOAT32 => {
@@ -2703,12 +2736,12 @@ fn tryDecodeCanonicalBorrowedSlab(
                         },
                         wire.WIRE_FIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(u64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_SFIXED64 => {
                             if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
-                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            @field(dst.*, fname) = castFixedInt(BaseT, mem.readInt(i64, vp[0..8], .little));
                             p = vp + 8;
                         },
                         wire.WIRE_FLOAT64 => {
@@ -2727,13 +2760,34 @@ fn tryDecodeCanonicalBorrowedSlab(
         }
     }
 
-    if (p != end) return false;
+    if (p != end or !ascii_acc.ok()) return false;
 
     // Pass 2: Single aligned slab allocation + direct in-place slice population.
     if (slab_bytes > 0) {
         try budget.addAlloc(slab_bytes);
         const slab_align = comptime mem.Alignment.fromByteUnits(maxTopSliceAlign(T));
         const slab = try allocator.alignedAlloc(u8, slab_align, slab_bytes);
+        var filled_mask: u32 = 0;
+        defer if (!committed) {
+            comptime var cleanup_idx: usize = 0;
+            inline for (info.field_types) |FT| {
+                const is_opt = @typeInfo(FT) == .optional;
+                const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+                if (comptime (isSliceType(BaseT) and !isByteSlice(BaseT))) {
+                    const s_idx = comptime cleanup_idx;
+                    cleanup_idx += 1;
+                    const Elem = @typeInfo(BaseT).pointer.child;
+                    if (comptime needsElemDeinit(Elem, false)) {
+                        if ((filled_mask & (@as(u32, 1) << @intCast(s_idx))) != 0) {
+                            const sp = spans[s_idx];
+                            const elem_ptr: [*]Elem = @ptrCast(@alignCast(slab.ptr + sp.offset));
+                            for (elem_ptr[0..sp.count]) |*e| deinitValue(allocator, Elem, e, false);
+                        }
+                    }
+                }
+            }
+            allocator.free(slab);
+        };
 
         comptime var fill_idx: usize = 0;
         inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
@@ -2759,13 +2813,18 @@ fn tryDecodeCanonicalBorrowedSlab(
                         budget,
                         &ascii_acc,
                     );
+                    filled_mask |= (@as(u32, 1) << @intCast(s_idx));
                     @field(dst.*, fname) = slice;
                 }
             }
         }
+        if (!ascii_acc.ok()) return false;
+        committed = true;
+        return true;
     }
 
-    return ascii_acc.ok();
+    committed = true;
+    return true;
 }
 
 /// Populates a pre-allocated `slice` directly from raw array element bytes.
@@ -2807,9 +2866,14 @@ inline fn fillSliceBorrowedDirect(
                 ap = eres.next;
             }
         } else {
+            var initialized: usize = 0;
+            errdefer if (comptime needsElemDeinit(Elem, false)) {
+                for (slice[0..initialized]) |*e| deinitValue(allocator, Elem, e, false);
+            };
             for (0..count) |i| {
                 const eres = readContainerSlicePtr(ap, ap_end, 0) orelse return error.UnexpectedEof;
                 slice[i] = defaultInit(Elem);
+                initialized = i + 1;
                 try decodeStructBody(allocator, Elem, &slice[i], eres.slice, depth + 1, false, budget, false);
                 ap = eres.next;
             }
@@ -2917,13 +2981,16 @@ inline fn decodeSliceBorrowedDirect(
     budget: *decoder_mod.DecodeBudget,
     ascii_acc: *simd.AsciiAcc,
 ) Error![]Elem {
-    try budget.addElements(count);
+    const remaining = @intFromPtr(ap_end) - @intFromPtr(ap_start);
     if (count == 0) {
-        if (ap_start != ap_end) return error.TrailingBytes;
+        if (remaining != 0) return error.TrailingBytes;
         return &.{};
     }
+    if (count > remaining) return error.InvalidArrayHeader;
+    try budget.addElements(count);
 
-    try budget.addAlloc(count *| @sizeOf(Elem));
+    const alloc_bytes = std.math.mul(usize, count, @sizeOf(Elem)) catch return error.AllocLimitExceeded;
+    try budget.addAlloc(alloc_bytes);
     const slice = try allocator.alloc(Elem, count);
     var initialized: usize = 0;
     errdefer {
@@ -3081,12 +3148,16 @@ fn decodeStructBody(
                 if (depth > budget.max_depth) return error.DepthLimitExceeded;
                 if (tryDecodeFlatBorrowed(T, dst, data)) return;
             } else {
+                const saved_budget = budget.*;
                 if (try tryDecodeCanonicalBorrowed(allocator, T, dst, data, depth, budget)) return;
+                budget.* = saved_budget;
             }
         } else {
+            const saved_budget = budget.*;
             if (try tryDecodeCanonicalFast(allocator, T, dst, data, depth, budget, copy_slices)) {
                 return;
             }
+            budget.* = saved_budget;
         }
     }
     return decodeStructBodySlow(allocator, T, dst, data, depth, merge, budget, copy_slices);
@@ -3228,8 +3299,9 @@ fn decodeMatchedField(
             const res = wire.readLenSlice(data, pos, 0) orelse return error.UnexpectedEof;
             if (copy_slices) {
                 try budget.addAlloc(res.slice.len);
+                const duped: []u8 = if (res.slice.len > 0) try allocator.dupe(u8, res.slice) else &.{};
                 if (field_ptr.*.len > 0) allocator.free(field_ptr.*);
-                field_ptr.* = if (res.slice.len > 0) try allocator.dupe(u8, res.slice) else &.{};
+                field_ptr.* = duped;
             } else {
                 field_ptr.* = @constCast(res.slice);
             }
@@ -3238,8 +3310,9 @@ fn decodeMatchedField(
             const res = try wire.readStrSlice(data, pos);
             if (copy_slices) {
                 try budget.addAlloc(res.slice.len);
+                const duped: []u8 = if (res.slice.len > 0) try allocator.dupe(u8, res.slice) else &.{};
                 if (field_ptr.*.len > 0) allocator.free(field_ptr.*);
-                field_ptr.* = if (res.slice.len > 0) try allocator.dupe(u8, res.slice) else &.{};
+                field_ptr.* = duped;
             } else {
                 field_ptr.* = @constCast(res.slice);
             }
@@ -3307,12 +3380,12 @@ fn decodeScalarPayload(
         },
         wire.WIRE_FIXED32 => {
             const v = wire.readFixed32(data[pos..]) orelse return error.UnexpectedEof;
-            out.* = @intCast(v);
+            out.* = castFixedInt(FT, v);
             return pos + 4;
         },
         wire.WIRE_SFIXED32 => {
             const v = wire.readSfixed32(data[pos..]) orelse return error.UnexpectedEof;
-            out.* = @intCast(v);
+            out.* = castFixedInt(FT, v);
             return pos + 4;
         },
         wire.WIRE_FLOAT32 => {
@@ -3321,12 +3394,12 @@ fn decodeScalarPayload(
         },
         wire.WIRE_FIXED64 => {
             const v = wire.readFixed64(data[pos..]) orelse return error.UnexpectedEof;
-            out.* = @intCast(v);
+            out.* = castFixedInt(FT, v);
             return pos + 8;
         },
         wire.WIRE_SFIXED64 => {
             const v = wire.readSfixed64(data[pos..]) orelse return error.UnexpectedEof;
-            out.* = @intCast(v);
+            out.* = castFixedInt(FT, v);
             return pos + 8;
         },
         wire.WIRE_FLOAT64 => {
@@ -3556,6 +3629,10 @@ fn buildValueSchemaMeta(
 
         if (schema_depth + 3 <= wire.MAX_NESTING_DEPTH) {
             if (try buildFieldChildSchema(allocator, FT, @field(val, fname), schema_depth + 2)) |child| {
+                errdefer {
+                    child.deinit(allocator);
+                    allocator.destroy(child);
+                }
                 try meta.children.put(allocator, fmeta.id, child);
             }
         }
@@ -3794,4 +3871,178 @@ test "canonical fast path and slow fallback parity (including SIMD varint arrays
     defer deinitBorrowed(gpa, &dec_na);
     try testing.expectEqualStrings(non_ascii.name, dec_na.name);
     try testing.expectEqualSlices(u32, non_ascii.nums, dec_na.nums);
+}
+
+test "borrowed canonical fast paths reject malformed WireArray amplification before allocating" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const Msg = struct {
+        pub const omnibuf_fields = .{
+            .nums = .{ .id = 1 },
+        };
+        nums: []const u32 = &.{},
+    };
+
+    // 7-byte packet: Field #1 WireArray (0x3B), len=5 (0x0B), elem=WIRE_UINT (0x00), count=1_000_000 (4B varint), 0 elem bytes.
+    var bad_pkt: [7]u8 = undefined;
+    bad_pkt[0] = (((1 << 4) | wire.WIRE_ARRAY) << 1) | 1;
+    bad_pkt[1] = (5 << 1) | 1;
+    bad_pkt[2] = wire.WIRE_UINT;
+    var vbuf: [9]u8 = undefined;
+    const n = wire.encodeVarint(&vbuf, 1_000_000);
+    try testing.expectEqual(@as(usize, 4), n);
+    @memcpy(bad_pkt[3..7], vbuf[0..n]);
+
+    const tight_opts = DecodeOptions{ .max_alloc_bytes = 64, .max_elements = 10_000_000 };
+    try testing.expectError(error.InvalidArrayHeader, unmarshalBorrowedWithOptions(gpa, Msg, &bad_pkt, tight_opts));
+    try testing.expectError(error.InvalidArrayHeader, unmarshalBorrowedLeakyWithOptions(gpa, Msg, &bad_pkt, tight_opts));
+    try testing.expectError(error.InvalidArrayHeader, unmarshalWithOptions(gpa, Msg, &bad_pkt, tight_opts));
+
+    // Also test fixed-width scalar array where count != remaining / 4.
+    const FixedMsg = struct {
+        pub const omnibuf_fields = .{
+            .vals = .{ .id = 1, .wire = WireOverride.fixed32 },
+        };
+        vals: []const u32 = &.{},
+    };
+    var bad_fixed: [9]u8 = undefined;
+    bad_fixed[0] = (((1 << 4) | wire.WIRE_ARRAY) << 1) | 1;
+    bad_fixed[1] = (7 << 1) | 1;
+    bad_fixed[2] = wire.WIRE_FIXED32;
+    bad_fixed[3] = (2 << 1) | 1; // claims 2 fixed32 elements (needs 8 bytes)
+    @memset(bad_fixed[4..9], 0); // only 5 bytes remaining
+    try testing.expectError(error.InvalidArrayHeader, unmarshalBorrowedWithOptions(gpa, FixedMsg, &bad_fixed, tight_opts));
+    try testing.expectError(error.InvalidArrayHeader, unmarshalBorrowedLeakyWithOptions(gpa, FixedMsg, &bad_fixed, tight_opts));
+}
+
+test "borrowed canonical fast paths restore budget and avoid slab leaks on non-ASCII fallback" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const FlatSub = struct {
+        pub const omnibuf_fields = .{
+            .label = .{ .id = 1 },
+        };
+        label: []const u8 = "",
+    };
+
+    const Msg = struct {
+        pub const omnibuf_fields = .{
+            .nums = .{ .id = 1 },
+            .name = .{ .id = 2 },
+            .subs = .{ .id = 3 },
+        };
+        nums: []const u32 = &.{},
+        name: []const u8 = "",
+        subs: []const FlatSub = &.{},
+    };
+
+    // Case 1: non-ASCII top-level string after a slice field triggers fallback.
+    // Exact element budget = 4 (would fail if fast path double-charged before fallback).
+    const orig1 = Msg{
+        .nums = &.{ 10, 20, 30, 40 },
+        .name = "M\xc3\xbcnchen",
+        .subs = &.{},
+    };
+    const bytes1 = try marshal(gpa, orig1);
+    defer gpa.free(bytes1);
+
+    const exact_opts = DecodeOptions{
+        .max_elements = 4,
+        .max_alloc_bytes = 4 * @sizeOf(u32),
+    };
+    var dec1 = try unmarshalBorrowedWithOptions(gpa, Msg, bytes1, exact_opts);
+    defer deinitBorrowed(gpa, &dec1);
+    try testing.expectEqualSlices(u32, orig1.nums, dec1.nums);
+    try testing.expectEqualStrings(orig1.name, dec1.name);
+
+    var dec1_leaky = try unmarshalBorrowedLeakyWithOptions(gpa, Msg, bytes1, exact_opts);
+    defer deinitBorrowed(gpa, &dec1_leaky);
+    try testing.expectEqualSlices(u32, orig1.nums, dec1_leaky.nums);
+    try testing.expectEqualStrings(orig1.name, dec1_leaky.name);
+
+    // Case 2: non-ASCII inside a []FlatSub triggers Pass 2 fallback in slab decoder.
+    // Using testing.allocator proves zero slab leak on fallback.
+    const orig2 = Msg{
+        .nums = &.{ 1, 2 },
+        .name = "ascii",
+        .subs = &.{.{ .label = "Z\xc3\xbcrich" }},
+    };
+    const bytes2 = try marshal(gpa, orig2);
+    defer gpa.free(bytes2);
+
+    const opts2 = DecodeOptions{
+        .max_elements = 3,
+        .max_alloc_bytes = 2 * @sizeOf(u32) + @sizeOf(FlatSub),
+    };
+    var dec2 = try unmarshalBorrowedLeakyWithOptions(gpa, Msg, bytes2, opts2);
+    defer deinitBorrowed(gpa, &dec2);
+    try testing.expectEqualSlices(u32, orig2.nums, dec2.nums);
+    try testing.expectEqual(@as(usize, 1), dec2.subs.len);
+    try testing.expectEqualStrings("Z\xc3\xbcrich", dec2.subs[0].label);
+}
+
+test "narrower integer fields with fixed32/fixed64 wire overrides truncate cleanly" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const NarrowMsg = struct {
+        pub const omnibuf_fields = .{
+            .a = .{ .id = 1, .wire = WireOverride.fixed32 },
+            .b = .{ .id = 2, .wire = WireOverride.sfixed32 },
+            .c = .{ .id = 3, .wire = WireOverride.fixed64 },
+            .d = .{ .id = 4, .wire = WireOverride.sfixed64 },
+        };
+        a: u8 = 0,
+        b: i16 = 0,
+        c: u16 = 0,
+        d: i8 = 0,
+    };
+
+    // Encode full-width values that exceed the narrower destination types.
+    var enc = encoder_mod.Encoder.init(gpa);
+    defer enc.deinit();
+    try enc.writeFixed32(1, 0x1234_5678);
+    try enc.writeSfixed32(2, @bitCast(@as(u32, 0x7654_FEDC)));
+    try enc.writeFixed64(3, 0x0123_4567_89AB_CDEF);
+    try enc.writeSfixed64(4, @bitCast(@as(u64, 0x1122_3344_5566_77FE)));
+
+    const d_owned = try unmarshal(gpa, NarrowMsg, enc.bytes());
+    const d_borrowed = try unmarshalBorrowed(gpa, NarrowMsg, enc.bytes());
+    const d_leaky = try unmarshalBorrowedLeaky(gpa, NarrowMsg, enc.bytes());
+
+    for ([_]NarrowMsg{ d_owned, d_borrowed, d_leaky }) |d| {
+        try testing.expectEqual(@as(u8, 0x78), d.a);
+        try testing.expectEqual(@as(i16, @bitCast(@as(u16, 0xFEDC))), d.b);
+        try testing.expectEqual(@as(u16, 0xCDEF), d.c);
+        try testing.expectEqual(@as(i8, -2), d.d);
+    }
+}
+
+test "tryDecodeCanonicalBorrowed preserves non-empty default on omitted slice field" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    const DefaultSliceMsg = struct {
+        pub const omnibuf_fields = .{
+            .id = .{ .id = 1 },
+            .nums = .{ .id = 2 },
+            .tag = .{ .id = 3 },
+        };
+        id: u32 = 0,
+        nums: []const u32 = &.{ 7, 8, 9 },
+        tag: []const u8 = "",
+    };
+
+    // Encode only id=1 and tag="ok", omitting nums.
+    var enc = encoder_mod.Encoder.init(gpa);
+    defer enc.deinit();
+    try enc.writeUint(1, 42);
+    try enc.writeString(3, "ok");
+
+    const dec = try unmarshalBorrowed(gpa, DefaultSliceMsg, enc.bytes());
+    try testing.expectEqual(@as(u32, 42), dec.id);
+    try testing.expectEqualSlices(u32, &.{ 7, 8, 9 }, dec.nums);
+    try testing.expectEqualStrings("ok", dec.tag);
 }

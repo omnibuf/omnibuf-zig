@@ -885,28 +885,36 @@ pub const OpaqueEditor = struct {
         var enc = encoder_mod.Encoder.init(self.allocator);
         errdefer enc.deinit();
         try enc.writeUint(field_num, v);
-        try self.setRawField(field_num, try enc.toOwnedSlice());
+        const raw = try enc.toOwnedSlice();
+        errdefer if (raw.len > 0) self.allocator.free(raw);
+        try self.setRawField(field_num, raw);
     }
 
     pub fn setSint(self: *OpaqueEditor, field_num: u32, v: i64) Allocator.Error!void {
         var enc = encoder_mod.Encoder.init(self.allocator);
         errdefer enc.deinit();
         try enc.writeSint(field_num, v);
-        try self.setRawField(field_num, try enc.toOwnedSlice());
+        const raw = try enc.toOwnedSlice();
+        errdefer if (raw.len > 0) self.allocator.free(raw);
+        try self.setRawField(field_num, raw);
     }
 
     pub fn setBool(self: *OpaqueEditor, field_num: u32, v: bool) Allocator.Error!void {
         var enc = encoder_mod.Encoder.init(self.allocator);
         errdefer enc.deinit();
         try enc.writeBool(field_num, v);
-        try self.setRawField(field_num, try enc.toOwnedSlice());
+        const raw = try enc.toOwnedSlice();
+        errdefer if (raw.len > 0) self.allocator.free(raw);
+        try self.setRawField(field_num, raw);
     }
 
     pub fn setString(self: *OpaqueEditor, field_num: u32, s: []const u8) Error!void {
         var enc = encoder_mod.Encoder.init(self.allocator);
         errdefer enc.deinit();
         try enc.writeString(field_num, s);
-        try self.setRawField(field_num, try enc.toOwnedSlice());
+        const raw = try enc.toOwnedSlice();
+        errdefer if (raw.len > 0) self.allocator.free(raw);
+        try self.setRawField(field_num, raw);
     }
 
     pub fn setSubMsgBody(self: *OpaqueEditor, field_num: u32, sub_body: []const u8) Allocator.Error!void {
@@ -915,7 +923,9 @@ pub const OpaqueEditor = struct {
         try enc.writeTag(field_num, wire.WIRE_SUB_MSG);
         try enc.writeVarint(sub_body.len);
         try enc.writeRaw(sub_body);
-        try self.setRawField(field_num, try enc.toOwnedSlice());
+        const raw = try enc.toOwnedSlice();
+        errdefer if (raw.len > 0) self.allocator.free(raw);
+        try self.setRawField(field_num, raw);
     }
 
     /// Emits the spliced OmniBuf packet into a newly allocated buffer.
@@ -970,4 +980,37 @@ test "opaque zero-copy lookup, nested hop, and field splicing" {
     try testing.expectEqual(@as(?u64, 999), view3.getUint(11));
     try testing.expectEqualStrings("added", view3.getString(12).?);
     try testing.expectEqualStrings("Frankfurt", view3.getNestedString(9, 3).?);
+}
+
+test "OpaqueEditor setters do not leak slices on OOM" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var editor = OpaqueEditor.init(fa.allocator(), &.{});
+        defer editor.deinit();
+        editor.setUint(1, 123) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        editor.setSint(2, -456) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        editor.setBool(3, true) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        editor.setString(4, "hello") catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        editor.setSubMsgBody(5, &.{}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break;
+    }
 }
