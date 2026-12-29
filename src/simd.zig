@@ -43,6 +43,21 @@ pub inline fn isAsciiSimd(bytes: []const u8) bool {
         return @reduce(.Max, v0 | v1) < 0x80;
     }
 
+    if (n <= 48) {
+        const v0 = load16(p);
+        const v1 = load16(p + 16);
+        const v2 = load16(p + n - 16);
+        return @reduce(.Max, (v0 | v1) | v2) < 0x80;
+    }
+
+    if (n <= 64) {
+        const v0 = load16(p);
+        const v1 = load16(p + 16);
+        const v2 = load16(p + 32);
+        const v3 = load16(p + n - 16);
+        return @reduce(.Max, (v0 | v1) | (v2 | v3)) < 0x80;
+    }
+
     return isAsciiSimdLong(bytes);
 }
 
@@ -51,16 +66,20 @@ fn isAsciiSimdLong(bytes: []const u8) bool {
     const p = bytes.ptr;
     var i: usize = 0;
 
+    var a0: Vec16 = @splat(0);
+    var a1: Vec16 = @splat(0);
+    var a2: Vec16 = @splat(0);
+    var a3: Vec16 = @splat(0);
+
     while (i + 256 <= n) : (i += 256) {
         const q = p + i;
-        const a0 = (load16(q) | load16(q + 16)) | (load16(q + 32) | load16(q + 48));
-        const a1 = (load16(q + 64) | load16(q + 80)) | (load16(q + 96) | load16(q + 112));
-        const a2 = (load16(q + 128) | load16(q + 144)) | (load16(q + 160) | load16(q + 176));
-        const a3 = (load16(q + 192) | load16(q + 208)) | (load16(q + 224) | load16(q + 240));
-        if (@reduce(.Max, (a0 | a1) | (a2 | a3)) >= 0x80) return false;
+        a0 |= (load16(q) | load16(q + 16)) | (load16(q + 32) | load16(q + 48));
+        a1 |= (load16(q + 64) | load16(q + 80)) | (load16(q + 96) | load16(q + 112));
+        a2 |= (load16(q + 128) | load16(q + 144)) | (load16(q + 160) | load16(q + 176));
+        a3 |= (load16(q + 192) | load16(q + 208)) | (load16(q + 224) | load16(q + 240));
     }
 
-    var acc: Vec16 = @splat(0);
+    var acc: Vec16 = (a0 | a1) | (a2 | a3);
     while (i + 64 <= n) : (i += 64) {
         const q = p + i;
         acc |= (load16(q) | load16(q + 16)) | (load16(q + 32) | load16(q + 48));
@@ -73,6 +92,152 @@ fn isAsciiSimdLong(bytes: []const u8) bool {
     }
     return @reduce(.Max, acc) < 0x80;
 }
+
+/// Copies `src` into non-overlapping `dst` while simultaneously checking whether
+/// every byte is 7-bit ASCII (`< 0x80`) in a single memory read pass.
+/// Returns `true` if all bytes are ASCII; returns `false` if any byte has bit 7 set
+/// (all bytes are still copied; caller should run `std.unicode.utf8ValidateSlice`).
+pub inline fn copyAsciiSimd(dst: [*]u8, src: []const u8) bool {
+    const n = src.len;
+    const p = src.ptr;
+
+    if (n < 16) {
+        if (n >= 8) {
+            const w0 = mem.readInt(u64, p[0..8], .little);
+            const w1 = mem.readInt(u64, p[n - 8 ..][0..8], .little);
+            mem.writeInt(u64, dst[0..8], w0, .little);
+            mem.writeInt(u64, dst[n - 8 ..][0..8], w1, .little);
+            return ((w0 | w1) & 0x8080_8080_8080_8080) == 0;
+        }
+        if (n >= 4) {
+            const w0 = mem.readInt(u32, p[0..4], .little);
+            const w1 = mem.readInt(u32, p[n - 4 ..][0..4], .little);
+            mem.writeInt(u32, dst[0..4], w0, .little);
+            mem.writeInt(u32, dst[n - 4 ..][0..4], w1, .little);
+            return ((w0 | w1) & 0x8080_8080) == 0;
+        }
+        if (n == 0) return true;
+        const b0 = p[0];
+        const b1 = p[n >> 1];
+        const b2 = p[n - 1];
+        dst[0] = b0;
+        dst[n >> 1] = b1;
+        dst[n - 1] = b2;
+        return (b0 | b1 | b2) < 0x80;
+    }
+
+    if (n <= 32) {
+        const v0 = load16(p);
+        const v1 = load16(p + n - 16);
+        dst[0..16].* = v0;
+        dst[n - 16 ..][0..16].* = v1;
+        return @reduce(.Max, v0 | v1) < 0x80;
+    }
+
+    if (n <= 48) {
+        const v0 = load16(p);
+        const v1 = load16(p + 16);
+        const v2 = load16(p + n - 16);
+        dst[0..16].* = v0;
+        dst[16..32].* = v1;
+        dst[n - 16 ..][0..16].* = v2;
+        return @reduce(.Max, (v0 | v1) | v2) < 0x80;
+    }
+
+    if (n <= 64) {
+        const v0 = load16(p);
+        const v1 = load16(p + 16);
+        const v2 = load16(p + 32);
+        const v3 = load16(p + n - 16);
+        dst[0..16].* = v0;
+        dst[16..32].* = v1;
+        dst[32..48].* = v2;
+        dst[n - 16 ..][0..16].* = v3;
+        return @reduce(.Max, (v0 | v1) | (v2 | v3)) < 0x80;
+    }
+
+    return copyAsciiSimdLong(dst, src);
+}
+
+fn copyAsciiSimdLong(dst: [*]u8, src: []const u8) bool {
+    const n = src.len;
+    const p = src.ptr;
+    var i: usize = 0;
+
+    var a0: Vec16 = @splat(0);
+    var a1: Vec16 = @splat(0);
+
+    while (i + 64 <= n) : (i += 64) {
+        const v0 = load16(p + i);
+        const v1 = load16(p + i + 16);
+        const v2 = load16(p + i + 32);
+        const v3 = load16(p + i + 48);
+        dst[i..][0..16].* = v0;
+        dst[i + 16 ..][0..16].* = v1;
+        dst[i + 32 ..][0..16].* = v2;
+        dst[i + 48 ..][0..16].* = v3;
+        a0 |= v0 | v1;
+        a1 |= v2 | v3;
+    }
+
+    var acc: Vec16 = a0 | a1;
+    while (i + 16 <= n) : (i += 16) {
+        const v = load16(p + i);
+        dst[i..][0..16].* = v;
+        acc |= v;
+    }
+    if (i < n) {
+        const v = load16(p + n - 16);
+        dst[n - 16 ..][0..16].* = v;
+        acc |= v;
+    }
+    return @reduce(.Max, acc) < 0x80;
+}
+
+/// Deferred SIMD/SWAR ASCII accumulator that folds multiple string checks into a
+/// single vector reduction and GPR high-bit test at the end of packet decoding.
+pub const AsciiAcc = struct {
+    vec: Vec16 = @splat(0),
+    gpr: u64 = 0,
+
+    pub inline fn add(self: *AsciiAcc, bytes: []const u8) void {
+        const n = bytes.len;
+        const p = bytes.ptr;
+        if (n < 16) {
+            if (n >= 8) {
+                const w0 = mem.readInt(u64, p[0..8], .little);
+                const w1 = mem.readInt(u64, p[n - 8 ..][0..8], .little);
+                self.gpr |= w0 | w1;
+            } else if (n >= 4) {
+                const w0 = mem.readInt(u32, p[0..4], .little);
+                const w1 = mem.readInt(u32, p[n - 4 ..][0..4], .little);
+                self.gpr |= @as(u64, w0 | w1);
+            } else if (n > 0) {
+                self.gpr |= @as(u64, p[0] | p[n >> 1] | p[n - 1]);
+            }
+            return;
+        }
+        if (n <= 32) {
+            self.vec |= load16(p) | load16(p + n - 16);
+            return;
+        }
+        if (n <= 48) {
+            self.vec |= (load16(p) | load16(p + 16)) | load16(p + n - 16);
+            return;
+        }
+        if (n <= 64) {
+            self.vec |= (load16(p) | load16(p + 16)) | (load16(p + 32) | load16(p + n - 16));
+            return;
+        }
+        if (!isAsciiSimdLong(bytes)) {
+            self.gpr |= 0x80;
+        }
+    }
+
+    pub inline fn ok(self: AsciiAcc) bool {
+        return (self.gpr & 0x8080_8080_8080_8080) == 0 and @reduce(.Max, self.vec) < 0x80;
+    }
+};
 
 /// Returns `true` iff every byte in `bytes` is a canonical boolean (`0x00` or `0x01`).
 pub inline fn allValidBoolBytesSimd(bytes: []const u8) bool {
@@ -138,6 +303,10 @@ pub inline fn validate1ByteVarintsSimd(bytes: []const u8, count: usize) usize {
         const w = mem.readInt(u64, p[i..][0..8], .little);
         if ((w & 0x0101_0101_0101_0101) != 0x0101_0101_0101_0101) break;
     }
+    while (i + 4 <= limit) : (i += 4) {
+        const w = mem.readInt(u32, p[i..][0..4], .little);
+        if ((w & 0x0101_0101) != 0x0101_0101) break;
+    }
     return i;
 }
 
@@ -169,6 +338,14 @@ pub inline fn decode1ByteVarintsU32Simd(src: []const u8, dst: []u32) usize {
         dp[i + 5] = @intCast((w >> 41) & 0x7F);
         dp[i + 6] = @intCast((w >> 49) & 0x7F);
         dp[i + 7] = @intCast((w >> 57) & 0x7F);
+    }
+    while (i + 4 <= limit) : (i += 4) {
+        const w = mem.readInt(u32, sp[i..][0..4], .little);
+        if ((w & 0x0101_0101) != 0x0101_0101) break;
+        dp[i + 0] = @intCast((w >> 1) & 0x7F);
+        dp[i + 1] = @intCast((w >> 9) & 0x7F);
+        dp[i + 2] = @intCast((w >> 17) & 0x7F);
+        dp[i + 3] = @intCast((w >> 25) & 0x7F);
     }
     return i;
 }
@@ -205,6 +382,16 @@ pub inline fn decode1ByteVarintsI32Simd(src: []const u8, dst: []i32) usize {
             dp[i + k] = half ^ sign;
         }
     }
+    while (i + 4 <= limit) : (i += 4) {
+        const w = mem.readInt(u32, sp[i..][0..4], .little);
+        if ((w & 0x0101_0101) != 0x0101_0101) break;
+        inline for (0..4) |k| {
+            const u: u32 = @intCast((w >> (k * 8 + 1)) & 0x7F);
+            const half: i32 = @bitCast(u >> 1);
+            const sign: i32 = -@as(i32, @intCast(u & 1));
+            dp[i + k] = half ^ sign;
+        }
+    }
     return i;
 }
 
@@ -223,6 +410,18 @@ pub inline fn encode1ByteVarintsU32Simd(src: []const u32, dst: []u8) usize {
         if (@reduce(.Max, v) > 127) break;
         const narrow: Vec16 = @truncate(v);
         dp[i..][0..16].* = (narrow << shift1) | v01;
+    }
+    while (i + 8 <= limit) : (i += 8) {
+        const v: @Vector(8, u32) = sp[i..][0..8].*;
+        if (@reduce(.Max, v) > 127) break;
+        const narrow: @Vector(8, u8) = @truncate(v);
+        dp[i..][0..8].* = (narrow << @as(@Vector(8, u8), @splat(1))) | @as(@Vector(8, u8), @splat(1));
+    }
+    while (i + 4 <= limit) : (i += 4) {
+        const v: @Vector(4, u32) = sp[i..][0..4].*;
+        if (@reduce(.Max, v) > 127) break;
+        const narrow: @Vector(4, u8) = @truncate(v);
+        dp[i..][0..4].* = (narrow << @as(@Vector(4, u8), @splat(1))) | @as(@Vector(4, u8), @splat(1));
     }
     return i;
 }
@@ -244,6 +443,26 @@ test "isAsciiSimd across all lengths and lane boundaries" {
                 try testing.expect(!isAsciiSimd(buf[0..len]));
                 buf[bad_pos] = 'a';
             }
+        }
+    }
+}
+
+test "copyAsciiSimd across all lengths and lane boundaries" {
+    const testing = std.testing;
+    var src: [300]u8 = undefined;
+    var dst: [300]u8 = undefined;
+    for (&src, 0..) |*b, idx| b.* = @intCast('!' + (idx % 90));
+
+    for (0..src.len) |len| {
+        @memset(dst[0..len], 0);
+        try testing.expect(copyAsciiSimd(&dst, src[0..len]));
+        try testing.expectEqualSlices(u8, src[0..len], dst[0..len]);
+        if (len > 0) {
+            const saved = src[len - 1];
+            src[len - 1] = 0xC3;
+            try testing.expect(!copyAsciiSimd(&dst, src[0..len]));
+            try testing.expectEqualSlices(u8, src[0..len], dst[0..len]);
+            src[len - 1] = saved;
         }
     }
 }
@@ -276,8 +495,7 @@ test "1-byte varint SIMD validate, decode u32, decode i32, and encode u32" {
 
     var encoded: [40]u8 = undefined;
     const enc_n = encode1ByteVarintsU32Simd(&src_u32, &encoded);
-    try testing.expectEqual(@as(usize, 32), enc_n);
-    for (32..40) |i| encoded[i] = @intCast((src_u32[i] << 1) | 1);
+    try testing.expectEqual(@as(usize, 40), enc_n);
 
     try testing.expectEqual(@as(usize, 40), validate1ByteVarintsSimd(&encoded, 40));
 
@@ -286,10 +504,20 @@ test "1-byte varint SIMD validate, decode u32, decode i32, and encode u32" {
     try testing.expectEqual(@as(usize, 40), dec_n);
     try testing.expectEqualSlices(u32, &src_u32, &dec_u32);
 
-    // Stop cleanly before a 2-byte varint at index 25
+    // Stop cleanly before a 2-byte varint at index 25 (16 + 8 = 24, next 4-lane block hits index 25)
     encoded[25] = 0x02;
     try testing.expectEqual(@as(usize, 24), validate1ByteVarintsSimd(&encoded, 40));
     try testing.expectEqual(@as(usize, 24), decode1ByteVarintsU32Simd(&encoded, &dec_u32));
+
+    // Verify 4-lane tail handles 6-element small arrays (e.g. 4 decoded via SWAR)
+    var small_u32 = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    var small_enc: [6]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), encode1ByteVarintsU32Simd(&small_u32, &small_enc));
+    small_enc[4] = (5 << 1) | 1;
+    small_enc[5] = (6 << 1) | 1;
+    var small_dec: [6]u32 = @splat(0);
+    try testing.expectEqual(@as(usize, 4), decode1ByteVarintsU32Simd(&small_enc, &small_dec));
+    try testing.expectEqualSlices(u32, small_u32[0..4], small_dec[0..4]);
 
     // ZigZag signed i32 SIMD decode (-64..63)
     var signed_raw: [32]u8 = undefined;

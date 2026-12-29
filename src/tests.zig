@@ -376,3 +376,133 @@ test "Opaque splicing grow, shrink, delete, and validation" {
     try testing.expectEqual(@as(?u64, 7), v_del.getUint(1));
     try testing.expectEqual(@as(?u64, 99), v_del.getUint(3));
 }
+
+test "marshalInto and unmarshalBorrowedLeaky round-trip, UTF-8, large containers, and fallbacks" {
+    const gpa = testing.allocator;
+
+    const Nested = struct {
+        pub const omnibuf_fields = .{
+            .label = .{ .id = 1 },
+            .score = .{ .id = 2 },
+        };
+        label: []const u8 = "",
+        score: u32 = 0,
+    };
+
+    const Packet = struct {
+        pub const omnibuf_fields = .{
+            .id = .{ .id = 1 },
+            .name = .{ .id = 2 },
+            .tags = .{ .id = 3 },
+            .nums = .{ .id = 4 },
+            .meta = .{ .id = 5 },
+            .items = .{ .id = 6 },
+        };
+        id: u64 = 0,
+        name: []const u8 = "",
+        tags: []const []const u8 = &.{},
+        nums: []const u32 = &.{},
+        meta: Nested = .{},
+        items: []const Nested = &.{},
+    };
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    // 1. Canonical ASCII round-trip via marshalInto + unmarshalBorrowedLeaky
+    const p1 = Packet{
+        .id = 42,
+        .name = "edge-rtr-01",
+        .tags = &.{ "alpha", "beta", "gamma" },
+        .nums = &.{ 1, 2, 3, 4, 167772160, 3232235520 },
+        .meta = .{ .label = "fra5", .score = 99 },
+        .items = &.{
+            .{ .label = "peer-a", .score = 10 },
+            .{ .label = "peer-b", .score = 20 },
+        },
+    };
+    const b1 = try omnibuf.marshalInto(gpa, &buf, p1);
+    const d1 = try omnibuf.unmarshalBorrowedLeaky(arena.allocator(), Packet, b1);
+    try testing.expectEqual(@as(u64, 42), d1.id);
+    try testing.expectEqualStrings("edge-rtr-01", d1.name);
+    try testing.expectEqual(@as(usize, 3), d1.tags.len);
+    try testing.expectEqualStrings("gamma", d1.tags[2]);
+    try testing.expectEqualSlices(u32, p1.nums, d1.nums);
+    try testing.expectEqualStrings("fra5", d1.meta.label);
+    try testing.expectEqual(@as(usize, 2), d1.items.len);
+    try testing.expectEqualStrings("peer-b", d1.items[1].label);
+    _ = arena.reset(.retain_capacity);
+
+    // 2. Non-ASCII valid UTF-8 fallback in top-level string, string array, and nested struct
+    const p_utf8 = Packet{
+        .id = 7,
+        .name = "München-🚀",
+        .tags = &.{ "café", "東京" },
+        .nums = &.{ 5, 6, 7, 8 },
+        .meta = .{ .label = "Zürich", .score = 12 },
+        .items = &.{.{ .label = "naïve", .score = 3 }},
+    };
+    const b_utf8 = try omnibuf.marshalInto(gpa, &buf, p_utf8);
+    const d_utf8 = try omnibuf.unmarshalBorrowedLeaky(arena.allocator(), Packet, b_utf8);
+    try testing.expectEqualStrings("München-🚀", d_utf8.name);
+    try testing.expectEqualStrings("東京", d_utf8.tags[1]);
+    try testing.expectEqualStrings("Zürich", d_utf8.meta.label);
+    try testing.expectEqualStrings("naïve", d_utf8.items[0].label);
+    _ = arena.reset(.retain_capacity);
+
+    // 3. Large >16 KiB container shift via marshalInto
+    const big = try gpa.alloc(u8, 20_000);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    const p_big = Packet{
+        .id = 100,
+        .name = "big",
+        .tags = &.{"t"},
+        .nums = &.{1},
+        .meta = .{ .label = big, .score = 7 },
+        .items = &.{.{ .label = "ok", .score = 1 }},
+    };
+    const b_big = try omnibuf.marshalInto(gpa, &buf, p_big);
+    const d_big = try omnibuf.unmarshalBorrowedLeaky(arena.allocator(), Packet, b_big);
+    try testing.expectEqual(@as(usize, 20_000), d_big.meta.label.len);
+    try testing.expectEqual(@as(u32, 7), d_big.meta.score);
+    _ = arena.reset(.retain_capacity);
+
+    // 4. Invalid UTF-8 rejected in both marshalInto and unmarshalBorrowedLeaky
+    const bad_utf8 = [_]u8{ 0xFF, 0xFE };
+    const p_bad = Packet{ .name = &bad_utf8 };
+    try testing.expectError(error.InvalidUtf8, omnibuf.marshalInto(gpa, &buf, p_bad));
+
+    var raw_bad: std.ArrayList(u8) = .empty;
+    defer raw_bad.deinit(gpa);
+    try omnibuf.wire.appendTag(gpa, &raw_bad, 2, omnibuf.WIRE_STRING);
+    try omnibuf.wire.appendVarint(gpa, &raw_bad, 2);
+    try raw_bad.appendSlice(gpa, &bad_utf8);
+    try testing.expectError(
+        error.InvalidUtf8,
+        omnibuf.unmarshalBorrowedLeaky(arena.allocator(), Packet, raw_bad.items),
+    );
+    _ = arena.reset(.retain_capacity);
+
+    // 5. Out-of-order + self-describing Field #0 fallback
+    const sd = try omnibuf.marshalWithOptions(gpa, p1, .{ .self_describing = true });
+    defer gpa.free(sd);
+    const d_sd = try omnibuf.unmarshalBorrowedLeaky(arena.allocator(), Packet, sd);
+    try testing.expectEqual(@as(u64, 42), d_sd.id);
+    try testing.expectEqualStrings("peer-a", d_sd.items[0].label);
+    _ = arena.reset(.retain_capacity);
+
+    // 6. DecodeOptions budget enforcement
+    const b1_budget = try omnibuf.marshalInto(gpa, &buf, p1);
+    try testing.expectError(
+        error.ElementLimitExceeded,
+        omnibuf.unmarshalBorrowedLeakyWithOptions(arena.allocator(), Packet, b1_budget, .{ .max_elements = 2 }),
+    );
+    try testing.expectError(
+        error.AllocLimitExceeded,
+        omnibuf.unmarshalBorrowedLeakyWithOptions(arena.allocator(), Packet, b1_budget, .{ .max_alloc_bytes = 8 }),
+    );
+}

@@ -230,6 +230,24 @@ fn isCanonicalFastField(comptime FT: type, comptime depth: usize) bool {
     return true;
 }
 
+/// Comptime predicate: true when `T` is a flat canonical struct containing only scalars
+/// and byte/string slices (no sub-messages, arrays, maps, or pointers).
+fn isFlatCanonicalStruct(comptime T: type) bool {
+    if (!isCanonicalFastStruct(T, 0)) return false;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_types) |FT| {
+        const BaseT = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (isMessageStruct(BaseT) or isMapType(BaseT) or isSingleStructPtr(BaseT)) return false;
+        if (isSliceType(BaseT) and !isByteSlice(BaseT)) return false;
+    }
+    return true;
+}
+
+fn fieldDefaultVal(comptime FT: type, comptime fattr: anytype) FT {
+    if (comptime fattr.defaultValue(FT)) |dv| return dv;
+    return defaultInit(FT);
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -266,12 +284,16 @@ pub fn marshal(allocator: Allocator, value: anytype) Error![]u8 {
 pub fn marshalWithOptions(allocator: Allocator, value: anytype, opts: EncodeOptions) Error![]u8 {
     const T = @TypeOf(value);
     if (!opts.self_describing and comptime isFastExactEncodable(T, 0)) {
-        const total = try measureStructExact(T, value);
+        var stack_buf: [2048]u8 = undefined;
+        if (try writeStructCheckedSmall(&stack_buf, T, value)) |n| {
+            const out = try allocator.alloc(u8, n);
+            @memcpy(out, stack_buf[0..n]);
+            return out;
+        }
+        const total = measureStructExactUnchecked(T, value);
         const out = try allocator.alloc(u8, total);
-        const written = if (total <= 16_383)
-            writeStructRawSmall(out.ptr, T, value)
-        else
-            writeStructRaw(out.ptr, T, value);
+        errdefer allocator.free(out);
+        const written = try writeStructRawChecked(out.ptr, T, value);
         std.debug.assert(written == total);
         return out;
     }
@@ -289,6 +311,13 @@ pub fn marshalWithOptions(allocator: Allocator, value: anytype, opts: EncodeOpti
     return buf.toOwnedSlice(allocator);
 }
 
+/// Clears `dst` (retaining allocated capacity) and encodes `value` directly into it.
+pub fn marshalInto(allocator: Allocator, dst: *std.ArrayList(u8), value: anytype) Error![]const u8 {
+    dst.clearRetainingCapacity();
+    try marshalAppend(allocator, dst, value, .{});
+    return dst.items;
+}
+
 /// Appends the encoded OmniBuf representation of `value` to `dst`.
 pub fn marshalAppend(allocator: Allocator, dst: *std.ArrayList(u8), value: anytype, opts: EncodeOptions) Error!void {
     const T = @TypeOf(value);
@@ -298,10 +327,18 @@ pub fn marshalAppend(allocator: Allocator, dst: *std.ArrayList(u8), value: anyty
         try meta.appendField0(allocator, dst);
     }
     if (comptime isFastExactEncodable(T, 0)) {
-        const total = try measureStructExact(T, value);
-        try dst.ensureUnusedCapacity(allocator, total);
         const old_len = dst.items.len;
-        const written = writeStructRaw(dst.allocatedSlice().ptr + old_len, T, value);
+        const cap = dst.capacity;
+        if (cap > old_len and cap - old_len >= 64) {
+            const avail = dst.allocatedSlice()[old_len..cap];
+            if (try writeStructCheckedSmall(avail, T, value)) |n| {
+                dst.items.len = old_len + n;
+                return;
+            }
+        }
+        const total = measureStructExactUnchecked(T, value);
+        try dst.ensureUnusedCapacity(allocator, total);
+        const written = try writeStructRawChecked(dst.allocatedSlice().ptr + old_len, T, value);
         std.debug.assert(written == total);
         dst.items.len = old_len + written;
         return;
@@ -313,9 +350,15 @@ pub fn marshalAppend(allocator: Allocator, dst: *std.ArrayList(u8), value: anyty
 pub fn marshalBuf(out_buf: []u8, value: anytype) Error![]const u8 {
     const T = @TypeOf(value);
     if (comptime isFastExactEncodable(T, 0)) {
+        if (try writeStructCheckedSmall(out_buf, T, value)) |n| {
+            return out_buf[0..n];
+        }
         const sz = try measureStructExact(T, value);
         if (out_buf.len < sz) return error.BufferTooSmall;
-        const written = writeStructRaw(out_buf.ptr, T, value);
+        const written = if (sz <= 16_383)
+            writeStructRawSmall(out_buf.ptr, T, value)
+        else
+            writeStructRaw(out_buf.ptr, T, value);
         std.debug.assert(written == sz);
         return out_buf[0..written];
     }
@@ -333,8 +376,7 @@ pub fn unmarshal(allocator: Allocator, comptime T: type, data: []const u8) Error
 
 /// Decodes an OmniBuf packet into `T` enforcing `DecodeOptions`.
 pub fn unmarshalWithOptions(allocator: Allocator, comptime T: type, data: []const u8, opts: DecodeOptions) Error!T {
-    var result = defaultInit(T);
-    errdefer deinitDecoded(allocator, &result);
+    var result: T = undefined;
     try unmarshalIntoWithOptions(allocator, &result, data, opts, true);
     return result;
 }
@@ -347,9 +389,33 @@ pub fn unmarshalBorrowed(allocator: Allocator, comptime T: type, data: []const u
 }
 
 pub fn unmarshalBorrowedWithOptions(allocator: Allocator, comptime T: type, data: []const u8, opts: DecodeOptions) Error!T {
-    var result = defaultInit(T);
-    errdefer deinitBorrowed(allocator, &result);
+    var result: T = undefined;
     try unmarshalIntoWithOptions(allocator, &result, data, opts, false);
+    return result;
+}
+
+/// Zero-copy decode where strings and byte slices borrow directly from `data`,
+/// coalescing top-level slice storage into a single aligned slab allocation for
+/// request-scoped arenas (`std.heap.ArenaAllocator` / `FixedBufferAllocator`).
+/// Matches `std.json.parseFromSliceLeaky` lifetime semantics: free the arena as a whole
+/// rather than calling `deinitBorrowed` on individual fields.
+pub fn unmarshalBorrowedLeaky(allocator: Allocator, comptime T: type, data: []const u8) Error!T {
+    return unmarshalBorrowedLeakyWithOptions(allocator, T, data, .{});
+}
+
+pub fn unmarshalBorrowedLeakyWithOptions(allocator: Allocator, comptime T: type, data: []const u8, opts: DecodeOptions) Error!T {
+    if (data.len > opts.max_message_bytes) return error.MessageTooLarge;
+    var result: T = undefined;
+    var budget = decoder_mod.DecodeBudget.fromOptions(opts);
+    if (comptime isCanonicalFastStruct(T, 0)) {
+        if (comptime isFlatCanonicalStruct(T)) {
+            if (0 > budget.max_depth) return error.DepthLimitExceeded;
+            if (tryDecodeFlatBorrowed(T, &result, data)) return result;
+        } else {
+            if (try tryDecodeCanonicalBorrowedSlab(allocator, T, &result, data, 0, &budget)) return result;
+        }
+    }
+    try decodeStructBodySlow(allocator, T, &result, data, 0, false, &budget, false);
     return result;
 }
 
@@ -477,6 +543,177 @@ fn defaultInit(comptime T: type) T {
         },
         else => @compileError("unsupported type for defaultInit: " ++ @typeName(T)),
     };
+}
+
+// ============================================================================
+// Single-Pass Bounds-Checked Small Encoder (Stack/Reusable Buffer Fast Path)
+// ============================================================================
+
+/// Encodes `val` in a single pass into `buf`, validating UTF-8 inline and backpatching
+/// 2-byte container lengths in place. Returns `null` if `buf` lacks capacity or any
+/// container exceeds 16,383 bytes (caller falls back to exact two-pass encoding).
+fn writeStructCheckedSmall(buf: []u8, comptime T: type, val: T) Error!?usize {
+    const end_ptr = buf.ptr + buf.len;
+    const end_written = (try writeStructCheckedSmallPtr(buf.ptr, end_ptr, T, val)) orelse return null;
+    return @intFromPtr(end_written) - @intFromPtr(buf.ptr);
+}
+
+fn writeStructCheckedSmallPtr(start_ptr: [*]u8, end_ptr: [*]const u8, comptime T: type, val: T) Error!?[*]u8 {
+    const info = @typeInfo(T).@"struct";
+    var p = start_ptr;
+    inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
+        const meta = comptime getFieldMeta(T, idx, fname);
+        const fval = @field(val, fname);
+        const should_emit = if (meta.omitempty) !isFieldEmpty(FT, meta.wire_override, fval) else true;
+        if (should_emit) {
+            p = (try writeFieldCheckedSmallPtr(p, end_ptr, meta.id, FT, meta.wire_override, fval)) orelse return null;
+        }
+    }
+    return p;
+}
+
+fn writeFieldCheckedSmallPtr(
+    start_ptr: [*]u8,
+    end_ptr: [*]const u8,
+    comptime field_num: u32,
+    comptime FT: type,
+    comptime ov: WireOverride,
+    val: FT,
+) Error!?[*]u8 {
+    if (@typeInfo(FT) == .optional) {
+        const inner = val orelse return start_ptr;
+        return writeFieldCheckedSmallPtr(start_ptr, end_ptr, field_num, @typeInfo(FT).optional.child, ov, inner);
+    }
+    var p = start_ptr;
+    const rem = @intFromPtr(end_ptr) - @intFromPtr(p);
+
+    if (comptime isMessageStruct(FT)) {
+        const tl = comptime comptimeTagLen(field_num, wire.WIRE_SUB_MSG);
+        if (rem < tl + 2) return null;
+        p += writeTagRaw(p, field_num, wire.WIRE_SUB_MSG);
+        const len_ptr = p;
+        p += 2;
+        const body_start = p;
+        p = (try writeStructCheckedSmallPtr(p, end_ptr, FT, val)) orelse return null;
+        const body_len = @intFromPtr(p) - @intFromPtr(body_start);
+        if (body_len > 16_383) return null;
+        wire.putOverlong2bVarint(len_ptr[0..2], @intCast(body_len));
+        return p;
+    }
+    if (comptime isByteSlice(FT)) {
+        if (val.len > 16_383) return null;
+        const wt = if (ov == .bytes) wire.WIRE_BYTES else wire.WIRE_STRING;
+        const tl = comptime comptimeTagLen(field_num, wt);
+        if (rem < tl + 9 + val.len) return null;
+        p += writeTagRaw(p, field_num, wt);
+        p += wire.putVarintRaw(p, val.len);
+        if (ov == .bytes) {
+            if (val.len > 0) @memcpy(p[0..val.len], val);
+        } else if (!simd.copyAsciiSimd(p, val)) {
+            @branchHint(.cold);
+            if (!std.unicode.utf8ValidateSlice(val)) return error.InvalidUtf8;
+        }
+        return p + val.len;
+    }
+    if (comptime isSliceType(FT)) {
+        const Elem = @typeInfo(FT).pointer.child;
+        const elem_wt = comptime elemWireType(Elem, ov);
+        const tl = comptime comptimeTagLen(field_num, wire.WIRE_ARRAY);
+        if (rem < tl + 2 + 1 + 9) return null;
+        p += writeTagRaw(p, field_num, wire.WIRE_ARRAY);
+        const len_ptr = p;
+        p += 2;
+        const body_start = p;
+        p[0] = elem_wt;
+        p += 1;
+        p += wire.putVarintRaw(p, val.len);
+        p = (try writeSliceElemsCheckedSmallPtr(p, end_ptr, Elem, ov, val)) orelse return null;
+        const body_len = @intFromPtr(p) - @intFromPtr(body_start);
+        if (body_len > 16_383) return null;
+        wire.putOverlong2bVarint(len_ptr[0..2], @intCast(body_len));
+        return p;
+    }
+    if (FT == bool) {
+        const tag_t = comptime comptimeTagBytes(field_num, wire.WIRE_BOOL_TRUE);
+        const tag_f = comptime comptimeTagBytes(field_num, wire.WIRE_BOOL_FALSE);
+        if (rem < tag_t.len) return null;
+        const tag = if (val) tag_t else tag_f;
+        p[0..tag.len].* = tag;
+        return p + tag.len;
+    }
+    const wt = comptime scalarWireType(FT, ov);
+    const tl = comptime comptimeTagLen(field_num, wt);
+    if (rem < tl + 9) return null;
+    p += writeTagRaw(p, field_num, wt);
+    p += writeScalarRaw(p, FT, ov, val);
+    return p;
+}
+
+fn writeSliceElemsCheckedSmallPtr(
+    start_ptr: [*]u8,
+    end_ptr: [*]const u8,
+    comptime Elem: type,
+    comptime ov: WireOverride,
+    items: []const Elem,
+) Error!?[*]u8 {
+    var p = start_ptr;
+    if (comptime isByteSlice(Elem)) {
+        for (items) |s| {
+            if (s.len > 16_383 or @intFromPtr(end_ptr) - @intFromPtr(p) < 9 + s.len) return null;
+            p += wire.putVarintRaw(p, s.len);
+            if (ov == .bytes) {
+                if (s.len > 0) @memcpy(p[0..s.len], s);
+            } else if (!simd.copyAsciiSimd(p, s)) {
+                @branchHint(.cold);
+                if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+            }
+            p += s.len;
+        }
+        return p;
+    }
+    if (comptime isMessageStruct(Elem)) {
+        for (items) |item| {
+            if (@intFromPtr(end_ptr) - @intFromPtr(p) < 2) return null;
+            const len_ptr = p;
+            p += 2;
+            const sub_start = p;
+            p = (try writeStructCheckedSmallPtr(p, end_ptr, Elem, item)) orelse return null;
+            const sub_len = @intFromPtr(p) - @intFromPtr(sub_start);
+            if (sub_len > 16_383) return null;
+            wire.putOverlong2bVarint(len_ptr[0..2], @intCast(sub_len));
+        }
+        return p;
+    }
+    const wt = comptime scalarWireType(Elem, ov);
+    if (comptime (Elem == u32 and wt == wire.WIRE_UINT)) {
+        var i: usize = 0;
+        while (i < items.len) {
+            const avail = @intFromPtr(end_ptr) - @intFromPtr(p);
+            if (items.len - i >= 4 and avail >= items.len - i and items[i] <= 127) {
+                const n = simd.encode1ByteVarintsU32Simd(items[i..], p[0 .. items.len - i]);
+                if (n > 0) {
+                    p += n;
+                    i += n;
+                    continue;
+                }
+            }
+            if (avail < 9) return null;
+            p += wire.putVarintRaw(p, items[i]);
+            i += 1;
+        }
+        return p;
+    }
+    const max_elem: usize = switch (wt) {
+        wire.WIRE_BOOL_FALSE => 1,
+        wire.WIRE_FIXED32, wire.WIRE_SFIXED32, wire.WIRE_FLOAT32 => 4,
+        wire.WIRE_FIXED64, wire.WIRE_SFIXED64, wire.WIRE_FLOAT64 => 8,
+        else => 9,
+    };
+    if (@intFromPtr(end_ptr) - @intFromPtr(p) < items.len *| max_elem) return null;
+    for (items) |item| {
+        p += writeScalarRaw(p, Elem, ov, item);
+    }
+    return p;
 }
 
 // ============================================================================
@@ -652,6 +889,97 @@ fn writeSliceElemsRawSmall(start_ptr: [*]u8, comptime Elem: type, comptime ov: W
     return writeSliceElemsRaw(start_ptr, Elem, ov, items);
 }
 
+fn writeStructRawChecked(start_ptr: [*]u8, comptime T: type, val: T) Error!usize {
+    const info = @typeInfo(T).@"struct";
+    var p = start_ptr;
+    inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
+        const meta = comptime getFieldMeta(T, idx, fname);
+        const fval = @field(val, fname);
+        const should_emit = if (meta.omitempty) !isFieldEmpty(FT, meta.wire_override, fval) else true;
+        if (should_emit) {
+            p += try writeFieldRawChecked(p, meta.id, FT, meta.wire_override, fval);
+        }
+    }
+    return @intFromPtr(p) - @intFromPtr(start_ptr);
+}
+
+fn writeFieldRawChecked(start_ptr: [*]u8, comptime field_num: u32, comptime FT: type, comptime ov: WireOverride, val: FT) Error!usize {
+    if (@typeInfo(FT) == .optional) {
+        const inner = val orelse return 0;
+        return writeFieldRawChecked(start_ptr, field_num, @typeInfo(FT).optional.child, ov, inner);
+    }
+    var p = start_ptr;
+    if (comptime isMessageStruct(FT)) {
+        p += writeTagRaw(p, field_num, wire.WIRE_SUB_MSG);
+        const sub_len = measureStructExactUnchecked(FT, val);
+        p += wire.putContainerLenRaw(p, sub_len);
+        p += try writeStructRawChecked(p, FT, val);
+        return @intFromPtr(p) - @intFromPtr(start_ptr);
+    }
+    if (comptime isByteSlice(FT)) {
+        const wt = if (ov == .bytes) wire.WIRE_BYTES else wire.WIRE_STRING;
+        p += writeTagRaw(p, field_num, wt);
+        p += wire.putVarintRaw(p, val.len);
+        if (ov == .bytes) {
+            if (val.len > 0) @memcpy(p[0..val.len], val);
+        } else if (!simd.copyAsciiSimd(p, val)) {
+            @branchHint(.cold);
+            if (!std.unicode.utf8ValidateSlice(val)) return error.InvalidUtf8;
+        }
+        p += val.len;
+        return @intFromPtr(p) - @intFromPtr(start_ptr);
+    }
+    if (comptime isSliceType(FT)) {
+        const Elem = @typeInfo(FT).pointer.child;
+        const elem_wt = comptime elemWireType(Elem, ov);
+        p += writeTagRaw(p, field_num, wire.WIRE_ARRAY);
+        const body_len = measureSliceBodyUnchecked(Elem, ov, val);
+        p += wire.putContainerLenRaw(p, body_len);
+        p[0] = elem_wt;
+        p += 1;
+        p += wire.putVarintRaw(p, val.len);
+        p += try writeSliceElemsRawChecked(p, Elem, ov, val);
+        return @intFromPtr(p) - @intFromPtr(start_ptr);
+    }
+    if (FT == bool) {
+        const tag_t = comptime comptimeTagBytes(field_num, wire.WIRE_BOOL_TRUE);
+        const tag_f = comptime comptimeTagBytes(field_num, wire.WIRE_BOOL_FALSE);
+        const tag = if (val) tag_t else tag_f;
+        p[0..tag.len].* = tag;
+        return tag.len;
+    }
+    const wt = comptime scalarWireType(FT, ov);
+    p += writeTagRaw(p, field_num, wt);
+    p += writeScalarRaw(p, FT, ov, val);
+    return @intFromPtr(p) - @intFromPtr(start_ptr);
+}
+
+fn writeSliceElemsRawChecked(start_ptr: [*]u8, comptime Elem: type, comptime ov: WireOverride, items: []const Elem) Error!usize {
+    var p = start_ptr;
+    if (comptime isByteSlice(Elem)) {
+        for (items) |s| {
+            p += wire.putVarintRaw(p, s.len);
+            if (ov == .bytes) {
+                if (s.len > 0) @memcpy(p[0..s.len], s);
+            } else if (!simd.copyAsciiSimd(p, s)) {
+                @branchHint(.cold);
+                if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+            }
+            p += s.len;
+        }
+        return @intFromPtr(p) - @intFromPtr(start_ptr);
+    }
+    if (comptime isMessageStruct(Elem)) {
+        for (items) |item| {
+            const sub_len = measureStructExactUnchecked(Elem, item);
+            p += wire.putContainerLenRaw(p, sub_len);
+            p += try writeStructRawChecked(p, Elem, item);
+        }
+        return @intFromPtr(p) - @intFromPtr(start_ptr);
+    }
+    return writeSliceElemsRaw(start_ptr, Elem, ov, items);
+}
+
 fn writeStructRaw(start_ptr: [*]u8, comptime T: type, val: T) usize {
     const info = @typeInfo(T).@"struct";
     var p = start_ptr;
@@ -777,7 +1105,7 @@ fn writeSliceElemsRaw(start_ptr: [*]u8, comptime Elem: type, comptime ov: WireOv
     if (comptime (Elem == u32 and wt == wire.WIRE_UINT)) {
         var i: usize = 0;
         while (i < items.len) {
-            if (items.len - i >= 16 and items[i] <= 127) {
+            if (items.len - i >= 4 and items[i] <= 127) {
                 const n = simd.encode1ByteVarintsU32Simd(items[i..], p[0 .. items.len - i]);
                 if (n > 0) {
                     p += n;
@@ -1795,6 +2123,945 @@ fn decodeSliceFast(
 }
 
 // ============================================================================
+// Single-Pass Raw-Pointer Canonical Borrowed Decoder + Flat Scalar Fast Path
+// ============================================================================
+
+const PtrSliceResult = struct {
+    slice: []const u8,
+    next: [*]const u8,
+};
+
+inline fn matchTagPtr(p: [*]const u8, end: [*]const u8, comptime field_num: u32, comptime wt: u8) bool {
+    const tb = comptime comptimeTagBytes(field_num, wt);
+    if (tb.len == 1) return p[0] == tb[0];
+    const expected_u16 = comptime mem.readInt(u16, &tb, .little);
+    return @intFromPtr(end) - @intFromPtr(p) >= 2 and mem.readInt(u16, p[0..2], .little) == expected_u16;
+}
+
+inline fn readVarintPtr(p: [*]const u8, end: [*]const u8) ?wire.VarintResult {
+    const rem = @intFromPtr(end) - @intFromPtr(p);
+    if (rem == 0) return null;
+    const b0 = p[0];
+    if ((b0 & 1) != 0) return .{ .value = @as(u64, b0 >> 1), .len = 1 };
+    if ((b0 & 2) != 0) {
+        if (rem < 2) return null;
+        return .{ .value = @as(u64, mem.readInt(u16, p[0..2], .little) >> 2), .len = 2 };
+    }
+    if ((b0 & 4) != 0) {
+        if (rem < 4) return null;
+        return .{ .value = @as(u64, mem.readInt(u32, p[0..4], .little) >> 3), .len = 4 };
+    }
+    if (b0 == 0) {
+        if (rem < 9) return null;
+        return .{ .value = mem.readInt(u64, p[1..9], .little), .len = 9 };
+    }
+    return null;
+}
+
+inline fn readLenSlicePtr(p: [*]const u8, end: [*]const u8) ?PtrSliceResult {
+    const rem = @intFromPtr(end) - @intFromPtr(p);
+    if (rem == 0) return null;
+    const b0 = p[0];
+    if ((b0 & 1) != 0) {
+        const len: usize = b0 >> 1;
+        if (len > rem - 1) return null;
+        const s = p + 1;
+        return .{ .slice = s[0..len], .next = s + len };
+    }
+    const vr = readVarintPtr(p, end) orelse return null;
+    const s = p + vr.len;
+    const avail = @intFromPtr(end) - @intFromPtr(s);
+    if (vr.value > avail) return null;
+    const len: usize = @intCast(vr.value);
+    return .{ .slice = s[0..len], .next = s + len };
+}
+
+inline fn readContainerSlicePtr(p: [*]const u8, end: [*]const u8, min_len: usize) ?PtrSliceResult {
+    const rem = @intFromPtr(end) - @intFromPtr(p);
+    if (rem >= 2) {
+        const u = mem.readInt(u16, p[0..2], .little);
+        if ((u & 3) == 2) {
+            const len: usize = u >> 2;
+            if (len < min_len or len > rem - 2) return null;
+            const s = p + 2;
+            return .{ .slice = s[0..len], .next = s + len };
+        }
+        if ((u & 1) != 0) {
+            const len: usize = (u & 0xFF) >> 1;
+            if (len < min_len or len > rem - 1) return null;
+            const s = p + 1;
+            return .{ .slice = s[0..len], .next = s + len };
+        }
+    }
+    const vr = readVarintPtr(p, end) orelse return null;
+    const s = p + vr.len;
+    const avail = @intFromPtr(end) - @intFromPtr(s);
+    if (vr.value < min_len or vr.value > avail) return null;
+    const len: usize = @intCast(vr.value);
+    return .{ .slice = s[0..len], .next = s + len };
+}
+
+/// Zero-allocation single-pass canonical borrowed decoder for flat scalar/string structs
+/// (such as `Location` and `Neighbor`). Folds all string ASCII checks into `ascii_acc`
+/// so callers pay only a single vector reduction across an entire packet.
+inline fn tryDecodeFlatBorrowedAcc(comptime T: type, dst: *T, data: []const u8, ascii_acc: *simd.AsciiAcc) bool {
+    const info = @typeInfo(T).@"struct";
+    var p: [*]const u8 = data.ptr;
+    const end: [*]const u8 = data.ptr + data.len;
+
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, FT, fattr, idx| {
+        const meta = comptime getFieldMeta(T, idx, fname);
+        const is_opt = @typeInfo(FT) == .optional;
+        const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+
+        if (@intFromPtr(p) < @intFromPtr(end)) {
+            if (comptime BaseT == bool) {
+                const tb_f = comptime comptimeTagBytes(meta.id, wire.WIRE_BOOL_FALSE);
+                if (tb_f.len == 1) {
+                    if ((p[0] & ~@as(u8, 2)) == tb_f[0]) {
+                        @field(dst.*, fname) = (p[0] & 2) != 0;
+                        p += 1;
+                    } else {
+                        @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                    }
+                } else if (@intFromPtr(end) - @intFromPtr(p) >= 2 and (p[0] & ~@as(u8, 4)) == tb_f[0] and p[1] == tb_f[1]) {
+                    @field(dst.*, fname) = (p[0] & 4) != 0;
+                    p += 2;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isByteSlice(BaseT)) {
+                const wt = if (meta.wire_override == .bytes) wire.WIRE_BYTES else wire.WIRE_STRING;
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const res = readLenSlicePtr(p + tl, end) orelse return false;
+                    if (wt == wire.WIRE_STRING) {
+                        ascii_acc.add(res.slice);
+                    }
+                    @field(dst.*, fname) = @constCast(res.slice);
+                    p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else {
+                const wt = comptime scalarWireType(BaseT, meta.wire_override);
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const vp = p + tl;
+                    switch (wt) {
+                        wire.WIRE_UINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(vr.value);
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_SINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(wire.decodeZigzag64(vr.value));
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_FIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_SFIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FLOAT32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_SFIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_FLOAT64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        else => return false,
+                    }
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            }
+        } else {
+            @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+        }
+    }
+
+    return p == end;
+}
+
+inline fn tryDecodeFlatBorrowed(comptime T: type, dst: *T, data: []const u8) bool {
+    var ascii_acc: simd.AsciiAcc = .{};
+    if (!tryDecodeFlatBorrowedAcc(T, dst, data, &ascii_acc)) return false;
+    return ascii_acc.ok();
+}
+
+/// Single-pass direct canonical borrowed decoder for structured messages (e.g. `PeerUpdate`).
+/// Folds all string ASCII checks across the packet and nested flat structs into one deferred
+/// `simd.AsciiAcc` check, falling back cleanly (with leak-free cleanup) on non-ASCII,
+/// out-of-order, unknown, or Field #0 packets.
+fn tryDecodeCanonicalBorrowed(
+    allocator: Allocator,
+    comptime T: type,
+    dst: *T,
+    data: []const u8,
+    depth: usize,
+    budget: *decoder_mod.DecodeBudget,
+) Error!bool {
+    if (depth > budget.max_depth) return error.DepthLimitExceeded;
+    const info = @typeInfo(T).@"struct";
+
+    if (data.len == 0) {
+        dst.* = defaultInit(T);
+        return true;
+    }
+
+    // Zero only heap-owning slice/submsg fields upfront so cleanup on fallback/error is always safe.
+    inline for (info.field_names, info.field_types) |fname, FT| {
+        const is_opt = @typeInfo(FT) == .optional;
+        const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+        if (comptime ((isSliceType(BaseT) and !isByteSlice(BaseT)) or
+            (isMessageStruct(BaseT) and needsElemDeinit(BaseT, false))))
+        {
+            @field(dst.*, fname) = if (is_opt) null else defaultInit(BaseT);
+        }
+    }
+
+    var allocated = false;
+    var committed = false;
+    defer if (!committed and allocated) deinitValue(allocator, T, dst, false);
+
+    var ascii_acc: simd.AsciiAcc = .{};
+    var p: [*]const u8 = data.ptr;
+    const end: [*]const u8 = data.ptr + data.len;
+
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, FT, fattr, idx| {
+        const meta = comptime getFieldMeta(T, idx, fname);
+        const is_opt = @typeInfo(FT) == .optional;
+        const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+
+        if (@intFromPtr(p) < @intFromPtr(end)) {
+            if (comptime BaseT == bool) {
+                const tb_f = comptime comptimeTagBytes(meta.id, wire.WIRE_BOOL_FALSE);
+                if (tb_f.len == 1) {
+                    if ((p[0] & ~@as(u8, 2)) == tb_f[0]) {
+                        @field(dst.*, fname) = (p[0] & 2) != 0;
+                        p += 1;
+                    } else {
+                        @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                    }
+                } else if (@intFromPtr(end) - @intFromPtr(p) >= 2 and (p[0] & ~@as(u8, 4)) == tb_f[0] and p[1] == tb_f[1]) {
+                    @field(dst.*, fname) = (p[0] & 4) != 0;
+                    p += 2;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isMessageStruct(BaseT)) {
+                if (matchTagPtr(p, end, meta.id, wire.WIRE_SUB_MSG)) {
+                    const tl = comptime comptimeTagLen(meta.id, wire.WIRE_SUB_MSG);
+                    const res = readContainerSlicePtr(p + tl, end, 0) orelse return false;
+                    if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+                    if (comptime isFlatCanonicalStruct(BaseT)) {
+                        if (is_opt) {
+                            var child: BaseT = undefined;
+                            if (!tryDecodeFlatBorrowedAcc(BaseT, &child, res.slice, &ascii_acc)) {
+                                @branchHint(.cold);
+                                try decodeStructBodySlow(allocator, BaseT, &child, res.slice, depth + 1, false, budget, false);
+                            }
+                            @field(dst.*, fname) = child;
+                        } else {
+                            if (!tryDecodeFlatBorrowedAcc(BaseT, &@field(dst.*, fname), res.slice, &ascii_acc)) {
+                                @branchHint(.cold);
+                                try decodeStructBodySlow(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
+                            }
+                        }
+                    } else {
+                        allocated = true;
+                        if (is_opt) {
+                            var child: BaseT = undefined;
+                            try decodeStructBody(allocator, BaseT, &child, res.slice, depth + 1, false, budget, false);
+                            @field(dst.*, fname) = child;
+                        } else {
+                            try decodeStructBody(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
+                        }
+                    }
+                    p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isByteSlice(BaseT)) {
+                const wt = if (meta.wire_override == .bytes) wire.WIRE_BYTES else wire.WIRE_STRING;
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const res = readLenSlicePtr(p + tl, end) orelse return false;
+                    if (wt == wire.WIRE_STRING) {
+                        ascii_acc.add(res.slice);
+                    }
+                    @field(dst.*, fname) = @constCast(res.slice);
+                    p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isSliceType(BaseT)) {
+                if (matchTagPtr(p, end, meta.id, wire.WIRE_ARRAY)) {
+                    const tl = comptime comptimeTagLen(meta.id, wire.WIRE_ARRAY);
+                    const res = readContainerSlicePtr(p + tl, end, 2) orelse return false;
+                    if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+                    const Elem = @typeInfo(BaseT).pointer.child;
+                    const exp_elem_wt = comptime elemWireType(Elem, meta.wire_override);
+                    const abody = res.slice;
+                    if (abody[0] != exp_elem_wt) return error.WireTypeMismatch;
+                    const a_end = abody.ptr + abody.len;
+                    const cvr = readVarintPtr(abody.ptr + 1, a_end) orelse return error.InvalidArrayHeader;
+                    if (cvr.value > std.math.maxInt(usize)) return error.ElementLimitExceeded;
+                    const count: usize = @intCast(cvr.value);
+                    const ap_start = abody.ptr + 1 + cvr.len;
+                    const decoded_slice = try decodeSliceBorrowedDirect(
+                        allocator,
+                        Elem,
+                        meta.wire_override,
+                        ap_start,
+                        a_end,
+                        count,
+                        depth + 1,
+                        budget,
+                        &ascii_acc,
+                    );
+                    if (decoded_slice.len > 0) allocated = true;
+                    @field(dst.*, fname) = decoded_slice;
+                    p = res.next;
+                }
+            } else {
+                const wt = comptime scalarWireType(BaseT, meta.wire_override);
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const vp = p + tl;
+                    switch (wt) {
+                        wire.WIRE_UINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(vr.value);
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_SINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(wire.decodeZigzag64(vr.value));
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_FIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_SFIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FLOAT32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_SFIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_FLOAT64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        else => return false,
+                    }
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            }
+        } else {
+            @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+        }
+    }
+
+    if (p != end or !ascii_acc.ok()) return false;
+    committed = true;
+    return true;
+}
+
+fn countTopSliceFields(comptime T: type) usize {
+    const info = @typeInfo(T).@"struct";
+    var count: usize = 0;
+    inline for (info.field_types) |FT| {
+        const BaseT = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (isSliceType(BaseT) and !isByteSlice(BaseT)) count += 1;
+    }
+    return count;
+}
+
+fn maxTopSliceAlign(comptime T: type) usize {
+    const info = @typeInfo(T).@"struct";
+    var max_a: usize = 1;
+    inline for (info.field_types) |FT| {
+        const BaseT = if (@typeInfo(FT) == .optional) @typeInfo(FT).optional.child else FT;
+        if (isSliceType(BaseT) and !isByteSlice(BaseT)) {
+            const Elem = @typeInfo(BaseT).pointer.child;
+            if (@alignOf(Elem) > max_a) max_a = @alignOf(Elem);
+        }
+    }
+    return max_a;
+}
+
+/// Single-slab canonical borrowed decoder for arena/leaky lifetimes (`unmarshalBorrowedLeaky`).
+/// Leverages OmniBuf's upfront `WireArray` element counts to allocate all top-level slices
+/// in a single aligned allocation instead of one allocation per slice field.
+fn tryDecodeCanonicalBorrowedSlab(
+    allocator: Allocator,
+    comptime T: type,
+    dst: *T,
+    data: []const u8,
+    depth: usize,
+    budget: *decoder_mod.DecodeBudget,
+) Error!bool {
+    if (depth > budget.max_depth) return error.DepthLimitExceeded;
+    const info = @typeInfo(T).@"struct";
+
+    if (data.len == 0) {
+        dst.* = defaultInit(T);
+        return true;
+    }
+
+    const num_slices = comptime countTopSliceFields(T);
+    if (comptime (num_slices == 0 or num_slices > 32)) {
+        return tryDecodeCanonicalBorrowed(allocator, T, dst, data, depth, budget);
+    }
+
+    const SliceSpan = struct {
+        ap_start: [*]const u8,
+        ap_end: [*]const u8,
+        count: usize,
+        offset: usize,
+    };
+
+    var spans: [num_slices]SliceSpan = undefined;
+    var present_mask: u32 = 0;
+    var slab_bytes: usize = 0;
+    var ascii_acc: simd.AsciiAcc = .{};
+    var p: [*]const u8 = data.ptr;
+    const end: [*]const u8 = data.ptr + data.len;
+
+    // Pass 1: Decode scalars + flat nested structs in-place and record slice headers (0 allocations).
+    comptime var slice_idx_acc: usize = 0;
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, FT, fattr, idx| {
+        const meta = comptime getFieldMeta(T, idx, fname);
+        const is_opt = @typeInfo(FT) == .optional;
+        const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+
+        if (comptime (isSliceType(BaseT) and !isByteSlice(BaseT))) {
+            const s_idx = comptime slice_idx_acc;
+            slice_idx_acc += 1;
+
+            if (@intFromPtr(p) < @intFromPtr(end) and matchTagPtr(p, end, meta.id, wire.WIRE_ARRAY)) {
+                const tl = comptime comptimeTagLen(meta.id, wire.WIRE_ARRAY);
+                const res = readContainerSlicePtr(p + tl, end, 2) orelse return false;
+                if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+                const Elem = @typeInfo(BaseT).pointer.child;
+                const exp_elem_wt = comptime elemWireType(Elem, meta.wire_override);
+                const abody = res.slice;
+                if (abody[0] != exp_elem_wt) return error.WireTypeMismatch;
+                const a_end = abody.ptr + abody.len;
+                const cvr = readVarintPtr(abody.ptr + 1, a_end) orelse return error.InvalidArrayHeader;
+                if (cvr.value > std.math.maxInt(usize)) return error.ElementLimitExceeded;
+                const count: usize = @intCast(cvr.value);
+                const ap_start = abody.ptr + 1 + cvr.len;
+                try budget.addElements(count);
+                if (count == 0) {
+                    if (ap_start != a_end) return error.TrailingBytes;
+                    @field(dst.*, fname) = &.{};
+                } else {
+                    slab_bytes = mem.alignForward(usize, slab_bytes, @alignOf(Elem));
+                    const bytes = count *| @sizeOf(Elem);
+                    spans[s_idx] = .{
+                        .ap_start = ap_start,
+                        .ap_end = a_end,
+                        .count = count,
+                        .offset = slab_bytes,
+                    };
+                    slab_bytes +|= bytes;
+                    present_mask |= (@as(u32, 1) << @intCast(s_idx));
+                }
+                p = res.next;
+            } else {
+                @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+            }
+        } else if (@intFromPtr(p) < @intFromPtr(end)) {
+            if (comptime BaseT == bool) {
+                const tb_f = comptime comptimeTagBytes(meta.id, wire.WIRE_BOOL_FALSE);
+                if (tb_f.len == 1) {
+                    if ((p[0] & ~@as(u8, 2)) == tb_f[0]) {
+                        @field(dst.*, fname) = (p[0] & 2) != 0;
+                        p += 1;
+                    } else {
+                        @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                    }
+                } else if (@intFromPtr(end) - @intFromPtr(p) >= 2 and (p[0] & ~@as(u8, 4)) == tb_f[0] and p[1] == tb_f[1]) {
+                    @field(dst.*, fname) = (p[0] & 4) != 0;
+                    p += 2;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isMessageStruct(BaseT)) {
+                if (matchTagPtr(p, end, meta.id, wire.WIRE_SUB_MSG)) {
+                    const tl = comptime comptimeTagLen(meta.id, wire.WIRE_SUB_MSG);
+                    const res = readContainerSlicePtr(p + tl, end, 0) orelse return false;
+                    if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+                    if (comptime isFlatCanonicalStruct(BaseT)) {
+                        if (is_opt) {
+                            var child: BaseT = undefined;
+                            if (!tryDecodeFlatBorrowedAcc(BaseT, &child, res.slice, &ascii_acc)) {
+                                try decodeStructBodySlow(allocator, BaseT, &child, res.slice, depth + 1, false, budget, false);
+                            }
+                            @field(dst.*, fname) = child;
+                        } else {
+                            if (!tryDecodeFlatBorrowedAcc(BaseT, &@field(dst.*, fname), res.slice, &ascii_acc)) {
+                                try decodeStructBodySlow(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
+                            }
+                        }
+                    } else {
+                        if (is_opt) {
+                            var child: BaseT = undefined;
+                            try decodeStructBody(allocator, BaseT, &child, res.slice, depth + 1, false, budget, false);
+                            @field(dst.*, fname) = child;
+                        } else {
+                            try decodeStructBody(allocator, BaseT, &@field(dst.*, fname), res.slice, depth + 1, false, budget, false);
+                        }
+                    }
+                    p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else if (comptime isByteSlice(BaseT)) {
+                const wt = if (meta.wire_override == .bytes) wire.WIRE_BYTES else wire.WIRE_STRING;
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const res = readLenSlicePtr(p + tl, end) orelse return false;
+                    if (wt == wire.WIRE_STRING) {
+                        ascii_acc.add(res.slice);
+                    }
+                    @field(dst.*, fname) = @constCast(res.slice);
+                    p = res.next;
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            } else {
+                const wt = comptime scalarWireType(BaseT, meta.wire_override);
+                if (matchTagPtr(p, end, meta.id, wt)) {
+                    const tl = comptime comptimeTagLen(meta.id, wt);
+                    const vp = p + tl;
+                    switch (wt) {
+                        wire.WIRE_UINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(vr.value);
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_SINT => {
+                            const vr = readVarintPtr(vp, end) orelse return false;
+                            @field(dst.*, fname) = @truncate(wire.decodeZigzag64(vr.value));
+                            p = vp + vr.len;
+                        },
+                        wire.WIRE_FIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_SFIXED32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FLOAT32 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 4) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u32, vp[0..4], .little));
+                            p = vp + 4;
+                        },
+                        wire.WIRE_FIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_SFIXED64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @intCast(mem.readInt(i64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        wire.WIRE_FLOAT64 => {
+                            if (@intFromPtr(end) - @intFromPtr(vp) < 8) return false;
+                            @field(dst.*, fname) = @bitCast(mem.readInt(u64, vp[0..8], .little));
+                            p = vp + 8;
+                        },
+                        else => return false,
+                    }
+                } else {
+                    @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+                }
+            }
+        } else {
+            @field(dst.*, fname) = comptime fieldDefaultVal(FT, fattr);
+        }
+    }
+
+    if (p != end) return false;
+
+    // Pass 2: Single aligned slab allocation + direct in-place slice population.
+    if (slab_bytes > 0) {
+        try budget.addAlloc(slab_bytes);
+        const slab_align = comptime mem.Alignment.fromByteUnits(maxTopSliceAlign(T));
+        const slab = try allocator.alignedAlloc(u8, slab_align, slab_bytes);
+
+        comptime var fill_idx: usize = 0;
+        inline for (info.field_names, info.field_types, 0..) |fname, FT, idx| {
+            const is_opt = @typeInfo(FT) == .optional;
+            const BaseT = if (is_opt) @typeInfo(FT).optional.child else FT;
+            if (comptime (isSliceType(BaseT) and !isByteSlice(BaseT))) {
+                const s_idx = comptime fill_idx;
+                fill_idx += 1;
+                if ((present_mask & (@as(u32, 1) << @intCast(s_idx))) != 0) {
+                    const meta = comptime getFieldMeta(T, idx, fname);
+                    const Elem = @typeInfo(BaseT).pointer.child;
+                    const sp = spans[s_idx];
+                    const elem_ptr: [*]Elem = @ptrCast(@alignCast(slab.ptr + sp.offset));
+                    const slice = elem_ptr[0..sp.count];
+                    try fillSliceBorrowedDirect(
+                        allocator,
+                        Elem,
+                        meta.wire_override,
+                        slice,
+                        sp.ap_start,
+                        sp.ap_end,
+                        depth + 1,
+                        budget,
+                        &ascii_acc,
+                    );
+                    @field(dst.*, fname) = slice;
+                }
+            }
+        }
+    }
+
+    return ascii_acc.ok();
+}
+
+/// Populates a pre-allocated `slice` directly from raw array element bytes.
+inline fn fillSliceBorrowedDirect(
+    allocator: Allocator,
+    comptime Elem: type,
+    comptime ov: WireOverride,
+    slice: []Elem,
+    ap_start: [*]const u8,
+    ap_end: [*]const u8,
+    depth: usize,
+    budget: *decoder_mod.DecodeBudget,
+    ascii_acc: *simd.AsciiAcc,
+) Error!void {
+    const count = slice.len;
+    var ap = ap_start;
+
+    if (comptime isByteSlice(Elem)) {
+        if (ov != .bytes) {
+            ascii_acc.add(ap_start[0 .. @intFromPtr(ap_end) - @intFromPtr(ap_start)]);
+        }
+        for (0..count) |i| {
+            const sres = readLenSlicePtr(ap, ap_end) orelse return error.UnexpectedEof;
+            slice[i] = @constCast(sres.slice);
+            ap = sres.next;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return;
+    }
+
+    if (comptime isMessageStruct(Elem)) {
+        if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+        if (comptime isFlatCanonicalStruct(Elem)) {
+            for (0..count) |i| {
+                const eres = readContainerSlicePtr(ap, ap_end, 0) orelse return error.UnexpectedEof;
+                if (!tryDecodeFlatBorrowedAcc(Elem, &slice[i], eres.slice, ascii_acc)) {
+                    try decodeStructBodySlow(allocator, Elem, &slice[i], eres.slice, depth + 1, false, budget, false);
+                }
+                ap = eres.next;
+            }
+        } else {
+            for (0..count) |i| {
+                const eres = readContainerSlicePtr(ap, ap_end, 0) orelse return error.UnexpectedEof;
+                slice[i] = defaultInit(Elem);
+                try decodeStructBody(allocator, Elem, &slice[i], eres.slice, depth + 1, false, budget, false);
+                ap = eres.next;
+            }
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return;
+    }
+
+    const wt = comptime scalarWireType(Elem, ov);
+    if (comptime (Elem == u32 and wt == wire.WIRE_UINT)) {
+        var i: usize = 0;
+        while (i < count) {
+            const avail = @intFromPtr(ap_end) - @intFromPtr(ap);
+            if (avail == 0) return error.InvalidVarint;
+            const b0 = ap[0];
+            if ((b0 & 1) != 0) {
+                if (count - i >= 4 and avail >= 4) {
+                    const k = simd.decode1ByteVarintsU32Simd(ap[0..avail], slice[i..count]);
+                    if (k > 0) {
+                        ap += k;
+                        i += k;
+                        continue;
+                    }
+                }
+                slice[i] = @as(u32, b0 >> 1);
+                ap += 1;
+                i += 1;
+                continue;
+            }
+            if ((b0 & 2) != 0) {
+                if (avail < 2) return error.InvalidVarint;
+                slice[i] = @as(u32, mem.readInt(u16, ap[0..2], .little) >> 2);
+                ap += 2;
+                i += 1;
+                continue;
+            }
+            if ((b0 & 4) != 0) {
+                if (avail < 4) return error.InvalidVarint;
+                slice[i] = mem.readInt(u32, ap[0..4], .little) >> 3;
+                ap += 4;
+                i += 1;
+                continue;
+            }
+            if (b0 == 0) {
+                if (avail < 9) return error.InvalidVarint;
+                slice[i] = @truncate(mem.readInt(u64, ap[1..9], .little));
+                ap += 9;
+                i += 1;
+                continue;
+            }
+            return error.InvalidVarint;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return;
+    }
+
+    if (comptime (Elem == i32 and wt == wire.WIRE_SINT)) {
+        var i: usize = 0;
+        while (i < count) {
+            const avail = @intFromPtr(ap_end) - @intFromPtr(ap);
+            if (count - i >= 4 and avail >= 4 and (ap[0] & 1) != 0) {
+                const k = simd.decode1ByteVarintsI32Simd(ap[0..avail], slice[i..]);
+                if (k > 0) {
+                    ap += k;
+                    i += k;
+                    continue;
+                }
+            }
+            const vr = readVarintPtr(ap, ap_end) orelse return error.InvalidVarint;
+            slice[i] = @truncate(wire.decodeZigzag64(vr.value));
+            ap += vr.len;
+            i += 1;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return;
+    }
+
+    if (comptime (Elem == bool and wt == wire.WIRE_BOOL_FALSE)) {
+        const rem_len = @intFromPtr(ap_end) - @intFromPtr(ap_start);
+        if (rem_len != count) return if (rem_len < count) error.UnexpectedEof else error.TrailingBytes;
+        if (!simd.allValidBoolBytesSimd(ap_start[0..count])) return error.InvalidBool;
+        for (0..count) |i| {
+            slice[i] = ap_start[i] == 1;
+        }
+        return;
+    }
+
+    const rem_slice = ap_start[0 .. @intFromPtr(ap_end) - @intFromPtr(ap_start)];
+    var pos: usize = 0;
+    for (0..count) |i| {
+        pos = try decodeScalarPayload(allocator, Elem, ov, &slice[i], rem_slice, pos, budget, false);
+    }
+    if (pos != rem_slice.len) return error.TrailingBytes;
+}
+
+/// Direct raw-pointer slice decoder for `tryDecodeCanonicalBorrowed`.
+inline fn decodeSliceBorrowedDirect(
+    allocator: Allocator,
+    comptime Elem: type,
+    comptime ov: WireOverride,
+    ap_start: [*]const u8,
+    ap_end: [*]const u8,
+    count: usize,
+    depth: usize,
+    budget: *decoder_mod.DecodeBudget,
+    ascii_acc: *simd.AsciiAcc,
+) Error![]Elem {
+    try budget.addElements(count);
+    if (count == 0) {
+        if (ap_start != ap_end) return error.TrailingBytes;
+        return &.{};
+    }
+
+    try budget.addAlloc(count *| @sizeOf(Elem));
+    const slice = try allocator.alloc(Elem, count);
+    var initialized: usize = 0;
+    errdefer {
+        if (comptime needsElemDeinit(Elem, false)) {
+            for (slice[0..initialized]) |*e| deinitValue(allocator, Elem, e, false);
+        }
+        allocator.free(slice);
+    }
+
+    var ap = ap_start;
+
+    if (comptime isByteSlice(Elem)) {
+        if (ov != .bytes) {
+            ascii_acc.add(ap_start[0 .. @intFromPtr(ap_end) - @intFromPtr(ap_start)]);
+        }
+        for (0..count) |i| {
+            const sres = readLenSlicePtr(ap, ap_end) orelse return error.UnexpectedEof;
+            slice[i] = @constCast(sres.slice);
+            ap = sres.next;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return slice;
+    }
+
+    if (comptime isMessageStruct(Elem)) {
+        if (depth + 1 > budget.max_depth) return error.DepthLimitExceeded;
+        if (comptime isFlatCanonicalStruct(Elem)) {
+            for (0..count) |i| {
+                const eres = readContainerSlicePtr(ap, ap_end, 0) orelse return error.UnexpectedEof;
+                if (!tryDecodeFlatBorrowedAcc(Elem, &slice[i], eres.slice, ascii_acc)) {
+                    @branchHint(.cold);
+                    try decodeStructBodySlow(allocator, Elem, &slice[i], eres.slice, depth + 1, false, budget, false);
+                }
+                ap = eres.next;
+            }
+        } else {
+            for (0..count) |i| {
+                const eres = readContainerSlicePtr(ap, ap_end, 0) orelse return error.UnexpectedEof;
+                slice[i] = defaultInit(Elem);
+                initialized = i + 1;
+                try decodeStructBody(allocator, Elem, &slice[i], eres.slice, depth + 1, false, budget, false);
+                ap = eres.next;
+            }
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return slice;
+    }
+
+    const wt = comptime scalarWireType(Elem, ov);
+    if (comptime (Elem == u32 and wt == wire.WIRE_UINT)) {
+        var i: usize = 0;
+        while (i < count) {
+            const avail = @intFromPtr(ap_end) - @intFromPtr(ap);
+            if (avail == 0) return error.InvalidVarint;
+            const b0 = ap[0];
+            if ((b0 & 1) != 0) {
+                if (count - i >= 4 and avail >= 4) {
+                    const k = simd.decode1ByteVarintsU32Simd(ap[0..avail], slice[i..count]);
+                    if (k > 0) {
+                        ap += k;
+                        i += k;
+                        continue;
+                    }
+                }
+                slice[i] = @as(u32, b0 >> 1);
+                ap += 1;
+                i += 1;
+                continue;
+            }
+            if ((b0 & 2) != 0) {
+                if (avail < 2) return error.InvalidVarint;
+                slice[i] = @as(u32, mem.readInt(u16, ap[0..2], .little) >> 2);
+                ap += 2;
+                i += 1;
+                continue;
+            }
+            if ((b0 & 4) != 0) {
+                if (avail < 4) return error.InvalidVarint;
+                slice[i] = mem.readInt(u32, ap[0..4], .little) >> 3;
+                ap += 4;
+                i += 1;
+                continue;
+            }
+            if (b0 == 0) {
+                if (avail < 9) return error.InvalidVarint;
+                slice[i] = @truncate(mem.readInt(u64, ap[1..9], .little));
+                ap += 9;
+                i += 1;
+                continue;
+            }
+            return error.InvalidVarint;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return slice;
+    }
+
+    if (comptime (Elem == i32 and wt == wire.WIRE_SINT)) {
+        var i: usize = 0;
+        while (i < count) {
+            const avail = @intFromPtr(ap_end) - @intFromPtr(ap);
+            if (count - i >= 4 and avail >= 4 and (ap[0] & 1) != 0) {
+                const k = simd.decode1ByteVarintsI32Simd(ap[0..avail], slice[i..]);
+                if (k > 0) {
+                    ap += k;
+                    i += k;
+                    continue;
+                }
+            }
+            const vr = readVarintPtr(ap, ap_end) orelse return error.InvalidVarint;
+            slice[i] = @truncate(wire.decodeZigzag64(vr.value));
+            ap += vr.len;
+            i += 1;
+        }
+        if (ap != ap_end) return error.TrailingBytes;
+        return slice;
+    }
+
+    if (comptime (Elem == bool and wt == wire.WIRE_BOOL_FALSE)) {
+        const rem_len = @intFromPtr(ap_end) - @intFromPtr(ap_start);
+        if (rem_len != count) return if (rem_len < count) error.UnexpectedEof else error.TrailingBytes;
+        if (!simd.allValidBoolBytesSimd(ap_start[0..count])) return error.InvalidBool;
+        for (0..count) |i| {
+            slice[i] = ap_start[i] == 1;
+        }
+        return slice;
+    }
+
+    const rem_slice = ap_start[0 .. @intFromPtr(ap_end) - @intFromPtr(ap_start)];
+    var pos: usize = 0;
+    for (0..count) |i| {
+        pos = try decodeScalarPayload(allocator, Elem, ov, &slice[i], rem_slice, pos, budget, false);
+        initialized = i + 1;
+    }
+    if (pos != rem_slice.len) return error.TrailingBytes;
+    return slice;
+}
+
+// ============================================================================
 // Comptime-Specialized Decoder Entrypoint + General Tag-Switch Fallback
 // ============================================================================
 
@@ -1809,8 +3076,17 @@ fn decodeStructBody(
     comptime copy_slices: bool,
 ) Error!void {
     if (!merge and comptime isCanonicalFastStruct(T, 0)) {
-        if (try tryDecodeCanonicalFast(allocator, T, dst, data, depth, budget, copy_slices)) {
-            return;
+        if (comptime !copy_slices) {
+            if (comptime isFlatCanonicalStruct(T)) {
+                if (depth > budget.max_depth) return error.DepthLimitExceeded;
+                if (tryDecodeFlatBorrowed(T, dst, data)) return;
+            } else {
+                if (try tryDecodeCanonicalBorrowed(allocator, T, dst, data, depth, budget)) return;
+            }
+        } else {
+            if (try tryDecodeCanonicalFast(allocator, T, dst, data, depth, budget, copy_slices)) {
+                return;
+            }
         }
     }
     return decodeStructBodySlow(allocator, T, dst, data, depth, merge, budget, copy_slices);
@@ -1831,6 +3107,7 @@ fn decodeStructBodySlow(
     if (!merge) {
         dst.* = defaultInit(T);
     }
+    errdefer if (!merge) deinitValue(allocator, T, dst, copy_slices);
 
     var pos: usize = 0;
     tag_loop: while (pos < data.len) {
