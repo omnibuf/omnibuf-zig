@@ -2,7 +2,7 @@
 default:
     @just --list
 
-# Build the library and executables (conformance-zig and omnibuf-bench)
+# Build the library and conformance-zig executable
 build:
     zig build
 
@@ -34,10 +34,13 @@ conformance:
     fi
     "$RUNNER" -tier blind,struct ./zig-out/bin/conformance-zig
 
+# Regenerate Zig Protobuf bindings for benchmarks using Arwalk/zig-protobuf
+gen-bench-proto:
+    cd benchmarks && zig build gen-proto
+
 # Run the PeerUpdate benchmark suite in ReleaseFast mode and write testdata/benchmarks.json
 bench:
-    zig build -Doptimize=ReleaseFast
-    ./zig-out/bin/omnibuf-bench
+    cd benchmarks && zig build -Doptimize=ReleaseFast && ./zig-out/bin/omnibuf-bench ../testdata/benchmarks.json
 
 # Package a clean Zig tarball into dist/ and verify zig fetch + downstream consumer import
 pack-tarball:
@@ -156,11 +159,11 @@ pack-tarball:
 
 # Format all Zig source files in place
 fmt:
-    zig fmt .
+    zig fmt build.zig build.zig.zon src benchmarks/build.zig benchmarks/build.zig.zon benchmarks/src
 
 # Check Zig source formatting without modifying files
 fmt-check:
-    zig fmt --check .
+    zig fmt --check build.zig build.zig.zon src benchmarks/build.zig benchmarks/build.zig.zon benchmarks/src
 
 # Verify strict compilation across debug and release targets
 lint:

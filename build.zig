@@ -23,25 +23,6 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(conformance_exe);
 
-    const bench_exe = b.addExecutable(.{
-        .name = "omnibuf-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench_main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "omnibuf", .module = omnibuf_mod },
-            },
-        }),
-    });
-    b.installArtifact(bench_exe);
-
-    const run_bench = b.addRunArtifact(bench_exe);
-    run_bench.step.dependOn(b.getInstallStep());
-    run_bench.addPassthruArgs();
-    const bench_step = b.step("bench", "Run PeerUpdate benchmarks and write testdata/benchmarks.json");
-    bench_step.dependOn(&run_bench.step);
-
     const lib_tests = b.addTest(.{
         .root_module = omnibuf_mod,
     });

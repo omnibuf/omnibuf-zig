@@ -1,0 +1,21 @@
+.{
+    .name = .omnibuf_benchmarks,
+    .version = "0.1.1",
+    .fingerprint = 0x7e0c6efebdc8daf6,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .omnibuf = .{
+            .path = "..",
+        },
+        .protobuf = .{
+            .url = "https://github.com/Arwalk/zig-protobuf/archive/refs/tags/v7.0.0.tar.gz",
+            .hash = "protobuf-7.0.0-0e82al-1OwBluM-Yzp86AUg3dvrhHETggVKXt6s854le",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "proto",
+        "src",
+    },
+}

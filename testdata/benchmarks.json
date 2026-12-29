@@ -13,22 +13,22 @@
       "results": [
         {
           "name": "OmniBuf (Zig Comptime)",
-          "nsPerOp": 58,
-          "opsPerSec": 17140423,
+          "nsPerOp": 59,
+          "opsPerSec": 16903626,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 242,
-          "opsPerSec": 4136250,
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 252,
+          "opsPerSec": 3975568,
           "wireBytes": 341
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 946,
-          "opsPerSec": 1057181,
+          "nsPerOp": 984,
+          "opsPerSec": 1016207,
           "wireBytes": 824
         }
       ]
@@ -41,19 +41,19 @@
         {
           "name": "OmniBuf (Zig Comptime)",
           "nsPerOp": 66,
-          "opsPerSec": 15199959,
+          "opsPerSec": 15052528,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 149,
-          "opsPerSec": 6710807
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 388,
+          "opsPerSec": 2580096
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 2321,
-          "opsPerSec": 430770
+          "nsPerOp": 2401,
+          "opsPerSec": 416531
         }
       ]
     },
@@ -64,20 +64,20 @@
       "results": [
         {
           "name": "OmniBuf (Zig Comptime)",
-          "nsPerOp": 44,
-          "opsPerSec": 22877650,
+          "nsPerOp": 43,
+          "opsPerSec": 23071942,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 149,
-          "opsPerSec": 6728166
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 391,
+          "opsPerSec": 2555276
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 2332,
-          "opsPerSec": 428855
+          "nsPerOp": 2377,
+          "opsPerSec": 420759
         }
       ]
     },
@@ -88,20 +88,20 @@
       "results": [
         {
           "name": "OmniBuf (Zig Comptime)",
-          "nsPerOp": 80,
-          "opsPerSec": 12464652,
+          "nsPerOp": 81,
+          "opsPerSec": 12375879,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 478,
-          "opsPerSec": 2091249
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 739,
+          "opsPerSec": 1352813
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 3601,
-          "opsPerSec": 277723
+          "nsPerOp": 3812,
+          "opsPerSec": 262335
         }
       ]
     },
@@ -112,22 +112,22 @@
       "results": [
         {
           "name": "OmniBuf (Zig Comptime)",
-          "nsPerOp": 899,
-          "opsPerSec": 1112532,
+          "nsPerOp": 1129,
+          "opsPerSec": 885547,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 1274,
-          "opsPerSec": 784802,
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 2634,
+          "opsPerSec": 379709,
           "wireBytes": 39227
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 27720,
-          "opsPerSec": 36075,
+          "nsPerOp": 28826,
+          "opsPerSec": 34690,
           "wireBytes": 39702
         }
       ]
@@ -139,22 +139,22 @@
       "results": [
         {
           "name": "OmniBuf (Zig Comptime)",
-          "nsPerOp": 648,
-          "opsPerSec": 1542326,
+          "nsPerOp": 625,
+          "opsPerSec": 1600018,
           "wireBytes": 21935,
           "highlight": true,
           "baseline": true
         },
         {
-          "name": "Protobuf (LEB128 Wire)",
-          "nsPerOp": 2293,
-          "opsPerSec": 436064,
+          "name": "Protobuf (zig-protobuf)",
+          "nsPerOp": 3353,
+          "opsPerSec": 298199,
           "wireBytes": 21923
         },
         {
           "name": "JSON (std.json)",
-          "nsPerOp": 27557,
-          "opsPerSec": 36288,
+          "nsPerOp": 27343,
+          "opsPerSec": 36572,
           "wireBytes": 23935
         }
       ]

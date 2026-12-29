@@ -1,9 +1,9 @@
 //! PeerUpdate benchmark suite comparing:
 //!   - OmniBuf (Zig Comptime) with Opaque zero-decode views for lookup & mutation
-//!   - Protobuf (LEB128 Wire) in pure Zig
+//!   - Protobuf (zig-protobuf v7.0.0) generated from benchmarks/proto/peer.proto
 //!   - JSON (std.json) in pure Zig
 //!
-//! Writes structured results to `testdata/benchmarks.json`.
+//! Writes structured results to `../testdata/benchmarks.json` (or CLI path).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -11,6 +11,7 @@ const mem = std.mem;
 const Io = std.Io;
 const Allocator = mem.Allocator;
 const omnibuf = @import("omnibuf");
+const pb = @import("gen/omnibuf/bench.pb.zig");
 
 // ============================================================================
 // PeerUpdate Schema (Canonical OmniBuf Benchmark Workload)
@@ -111,6 +112,38 @@ fn createSamplePeerUpdate() PeerUpdate {
     };
 }
 
+fn toPbPeerUpdate(allocator: Allocator, src: *const PeerUpdate) !pb.PeerUpdate {
+    var msg: pb.PeerUpdate = .{
+        .asn = src.asn,
+        .router_id = src.router_id,
+        .active = src.active,
+        .uptime_sec = src.uptime_sec,
+        .rssi_dbm = src.rssi_dbm,
+        .cpu_load = src.cpu_load,
+        .location = .{
+            .region = src.location.region,
+            .datacenter = src.location.datacenter,
+            .city = src.location.city,
+            .rack = src.location.rack,
+            .latitude = src.location.latitude,
+            .longitude = src.location.longitude,
+        },
+        .sequence = src.sequence,
+    };
+    try msg.tags.appendSlice(allocator, src.tags);
+    try msg.prefixes.appendSlice(allocator, src.prefixes);
+    try msg.neighbors.ensureTotalCapacity(allocator, src.neighbors.len);
+    for (src.neighbors) |nb| {
+        msg.neighbors.appendAssumeCapacity(.{
+            .peer_asn = nb.peer_asn,
+            .router = nb.router,
+            .latency_us = nb.latency_us,
+            .established = nb.established,
+        });
+    }
+    return msg;
+}
+
 // ============================================================================
 // Checksum & Anti-DCE Sinks
 // ============================================================================
@@ -162,6 +195,40 @@ fn computePeerChecksum(p: *const PeerUpdate) u64 {
     return h;
 }
 
+fn computePbPeerChecksum(p: *const pb.PeerUpdate) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    h = mixU64(h, p.asn);
+    h = mixStr(h, p.router_id);
+    h = mixU64(h, if (p.active) 1 else 0);
+    h = mixU64(h, p.uptime_sec);
+    h = mixU64(h, @bitCast(@as(i64, p.rssi_dbm)));
+    h = mixU64(h, @as(u64, @bitCast(p.cpu_load)));
+
+    h = mixU64(h, p.tags.items.len);
+    for (p.tags.items) |t| h = mixStr(h, t);
+
+    h = mixU64(h, p.prefixes.items.len);
+    for (p.prefixes.items) |pref| h = mixU64(h, pref);
+
+    const loc = p.location orelse pb.Location{};
+    h = mixStr(h, loc.region);
+    h = mixStr(h, loc.datacenter);
+    h = mixStr(h, loc.city);
+    h = mixU64(h, loc.rack);
+    h = mixU64(h, @as(u32, @bitCast(loc.latitude)));
+    h = mixU64(h, @as(u32, @bitCast(loc.longitude)));
+
+    h = mixU64(h, p.neighbors.items.len);
+    for (p.neighbors.items) |nb| {
+        h = mixU64(h, nb.peer_asn);
+        h = mixStr(h, nb.router);
+        h = mixU64(h, nb.latency_us);
+        h = mixU64(h, if (nb.established) 1 else 0);
+    }
+    h = mixU64(h, p.sequence);
+    return h;
+}
+
 inline fn digestPeerLight(p: *const PeerUpdate) u64 {
     return @as(u64, p.asn) ^
         p.router_id.len ^
@@ -179,345 +246,45 @@ inline fn digestPeerLight(p: *const PeerUpdate) u64 {
         p.location.rack;
 }
 
-// ============================================================================
-// Protobuf LEB128 Wire Codec (Canonical proto3 for PeerUpdate, 341B)
-// ============================================================================
-
-const pb_leb128 = struct {
-    inline fn leb128Size(v_in: u64) usize {
-        var v = v_in;
-        var n: usize = 1;
-        while (v >= 0x80) : (n += 1) {
-            v >>= 7;
-        }
-        return n;
-    }
-
-    inline fn appendLeb128(allocator: Allocator, dst: *std.ArrayList(u8), v_in: u64) Allocator.Error!void {
-        try dst.ensureUnusedCapacity(allocator, 10);
-        var v = v_in;
-        while (v >= 0x80) {
-            dst.appendAssumeCapacity(@intCast((v & 0x7F) | 0x80));
-            v >>= 7;
-        }
-        dst.appendAssumeCapacity(@intCast(v));
-    }
-
-    inline fn readLeb128(data: []const u8, pos: *usize) !u64 {
-        var result: u64 = 0;
-        var shift: u6 = 0;
-        var i: usize = 0;
-        while (i < 10) : (i += 1) {
-            if (pos.* >= data.len) return error.UnexpectedEof;
-            const b = data[pos.*];
-            pos.* += 1;
-            if (i == 9 and b > 1) return error.InvalidVarint;
-            result |= @as(u64, b & 0x7F) << shift;
-            if ((b & 0x80) == 0) return result;
-            shift += 7;
-        }
-        return error.InvalidVarint;
-    }
-
-    fn appendStrField(allocator: Allocator, dst: *std.ArrayList(u8), fnum: u32, s: []const u8) !void {
-        if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-        if (s.len == 0) return;
-        try appendLeb128(allocator, dst, (@as(u64, fnum) << 3) | 2);
-        try appendLeb128(allocator, dst, s.len);
-        try dst.appendSlice(allocator, s);
-    }
-
-    fn locationBodySize(loc: *const Location) usize {
-        var sz: usize = 0;
-        if (loc.region.len > 0) sz += 1 + leb128Size(loc.region.len) + loc.region.len;
-        if (loc.datacenter.len > 0) sz += 1 + leb128Size(loc.datacenter.len) + loc.datacenter.len;
-        if (loc.city.len > 0) sz += 1 + leb128Size(loc.city.len) + loc.city.len;
-        if (loc.rack != 0) sz += 1 + leb128Size(loc.rack);
-        if (@as(u32, @bitCast(loc.latitude)) != 0) sz += 5;
-        if (@as(u32, @bitCast(loc.longitude)) != 0) sz += 5;
-        return sz;
-    }
-
-    fn neighborBodySize(nb: *const Neighbor) usize {
-        var sz: usize = 0;
-        if (nb.peer_asn != 0) sz += 1 + leb128Size(nb.peer_asn);
-        if (nb.router.len > 0) sz += 1 + leb128Size(nb.router.len) + nb.router.len;
-        if (nb.latency_us != 0) sz += 1 + leb128Size(nb.latency_us);
-        if (nb.established) sz += 2;
-        return sz;
-    }
-
-    fn encodePeerUpdateInto(allocator: Allocator, out: *std.ArrayList(u8), msg: *const PeerUpdate) ![]const u8 {
-        out.clearRetainingCapacity();
-        try out.ensureTotalCapacity(allocator, 512);
-
-        if (msg.asn != 0) {
-            try appendLeb128(allocator, out, (1 << 3) | 0);
-            try appendLeb128(allocator, out, msg.asn);
-        }
-        try appendStrField(allocator, out, 2, msg.router_id);
-        if (msg.active) {
-            try out.appendSlice(allocator, &.{ (3 << 3) | 0, 1 });
-        }
-        if (msg.uptime_sec != 0) {
-            try appendLeb128(allocator, out, (4 << 3) | 0);
-            try appendLeb128(allocator, out, msg.uptime_sec);
-        }
-        if (msg.rssi_dbm != 0) {
-            try appendLeb128(allocator, out, (5 << 3) | 0);
-            try appendLeb128(allocator, out, omnibuf.wire.encodeZigzag32(msg.rssi_dbm));
-        }
-        const cpu_bits: u64 = @bitCast(msg.cpu_load);
-        if (cpu_bits != 0) {
-            try out.append(allocator, (6 << 3) | 1);
-            var tmp: [8]u8 = undefined;
-            mem.writeInt(u64, &tmp, cpu_bits, .little);
-            try out.appendSlice(allocator, &tmp);
-        }
-        for (msg.tags) |tag| {
-            if (!omnibuf.wire.isValidUtf8(tag)) return error.InvalidUtf8;
-            try appendLeb128(allocator, out, (7 << 3) | 2);
-            try appendLeb128(allocator, out, tag.len);
-            try out.appendSlice(allocator, tag);
-        }
-        if (msg.prefixes.len > 0) {
-            var packed_len: usize = 0;
-            for (msg.prefixes) |p| packed_len += leb128Size(p);
-            try appendLeb128(allocator, out, (8 << 3) | 2);
-            try appendLeb128(allocator, out, packed_len);
-            for (msg.prefixes) |p| try appendLeb128(allocator, out, p);
-        }
-        const loc_sz = locationBodySize(&msg.location);
-        try appendLeb128(allocator, out, (9 << 3) | 2);
-        try appendLeb128(allocator, out, loc_sz);
-        try appendStrField(allocator, out, 1, msg.location.region);
-        try appendStrField(allocator, out, 2, msg.location.datacenter);
-        try appendStrField(allocator, out, 3, msg.location.city);
-        if (msg.location.rack != 0) {
-            try appendLeb128(allocator, out, (4 << 3) | 0);
-            try appendLeb128(allocator, out, msg.location.rack);
-        }
-        const lat_bits: u32 = @bitCast(msg.location.latitude);
-        if (lat_bits != 0) {
-            try out.append(allocator, (5 << 3) | 5);
-            var tmp: [4]u8 = undefined;
-            mem.writeInt(u32, &tmp, lat_bits, .little);
-            try out.appendSlice(allocator, &tmp);
-        }
-        const lon_bits: u32 = @bitCast(msg.location.longitude);
-        if (lon_bits != 0) {
-            try out.append(allocator, (6 << 3) | 5);
-            var tmp: [4]u8 = undefined;
-            mem.writeInt(u32, &tmp, lon_bits, .little);
-            try out.appendSlice(allocator, &tmp);
-        }
-        for (msg.neighbors) |*nb| {
-            const nb_sz = neighborBodySize(nb);
-            try appendLeb128(allocator, out, (10 << 3) | 2);
-            try appendLeb128(allocator, out, nb_sz);
-            if (nb.peer_asn != 0) {
-                try appendLeb128(allocator, out, (1 << 3) | 0);
-                try appendLeb128(allocator, out, nb.peer_asn);
-            }
-            try appendStrField(allocator, out, 2, nb.router);
-            if (nb.latency_us != 0) {
-                try appendLeb128(allocator, out, (3 << 3) | 0);
-                try appendLeb128(allocator, out, nb.latency_us);
-            }
-            if (nb.established) {
-                try out.appendSlice(allocator, &.{ (4 << 3) | 0, 1 });
-            }
-        }
-        if (msg.sequence != 0) {
-            try appendLeb128(allocator, out, (11 << 3) | 0);
-            try appendLeb128(allocator, out, msg.sequence);
-        }
-        return out.items;
-    }
-
-    fn encodePeerUpdate(allocator: Allocator, msg: *const PeerUpdate) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        _ = try encodePeerUpdateInto(allocator, &out, msg);
-        return out.toOwnedSlice(allocator);
-    }
-
-    fn readLenSlicePb(data: []const u8, pos: *usize) ![]const u8 {
-        const len64 = try readLeb128(data, pos);
-        if (len64 > data.len - pos.*) return error.UnexpectedEof;
-        const len: usize = @intCast(len64);
-        const s = data[pos.* .. pos.* + len];
-        pos.* += len;
-        return s;
-    }
-
-    fn decodeLocationBorrowed(data: []const u8, out: *Location) !void {
-        var pos: usize = 0;
-        while (pos < data.len) {
-            const tag = try readLeb128(data, &pos);
-            const fnum = tag >> 3;
-            const wt = tag & 7;
-            switch (fnum) {
-                1 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    out.region = s;
-                },
-                2 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    out.datacenter = s;
-                },
-                3 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    out.city = s;
-                },
-                4 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    out.rack = @truncate(try readLeb128(data, &pos));
-                },
-                5 => {
-                    if (wt != 5 or data.len - pos < 4) return error.UnexpectedEof;
-                    out.latitude = @bitCast(mem.readInt(u32, data[pos..][0..4], .little));
-                    pos += 4;
-                },
-                6 => {
-                    if (wt != 5 or data.len - pos < 4) return error.UnexpectedEof;
-                    out.longitude = @bitCast(mem.readInt(u32, data[pos..][0..4], .little));
-                    pos += 4;
-                },
-                else => return error.InvalidTag,
-            }
-        }
-    }
-
-    fn decodeNeighborBorrowed(data: []const u8) !Neighbor {
-        var nb: Neighbor = .{};
-        var pos: usize = 0;
-        while (pos < data.len) {
-            const tag = try readLeb128(data, &pos);
-            const fnum = tag >> 3;
-            const wt = tag & 7;
-            switch (fnum) {
-                1 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    nb.peer_asn = @truncate(try readLeb128(data, &pos));
-                },
-                2 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    nb.router = s;
-                },
-                3 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    nb.latency_us = @truncate(try readLeb128(data, &pos));
-                },
-                4 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    nb.established = (try readLeb128(data, &pos)) != 0;
-                },
-                else => return error.InvalidTag,
-            }
-        }
-        return nb;
-    }
-
-    fn decodePeerUpdate(allocator: Allocator, data: []const u8) !PeerUpdate {
-        var msg: PeerUpdate = .{};
-        errdefer omnibuf.deinitBorrowed(allocator, &msg);
-
-        var tags_list: std.ArrayList([]const u8) = .empty;
-        errdefer tags_list.deinit(allocator);
-        var prefixes_list: std.ArrayList(u32) = .empty;
-        errdefer prefixes_list.deinit(allocator);
-        var neighbors_list: std.ArrayList(Neighbor) = .empty;
-        errdefer neighbors_list.deinit(allocator);
-
-        var pos: usize = 0;
-        while (pos < data.len) {
-            const tag = try readLeb128(data, &pos);
-            const fnum = tag >> 3;
-            const wt = tag & 7;
-            switch (fnum) {
-                1 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    msg.asn = @truncate(try readLeb128(data, &pos));
-                },
-                2 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    msg.router_id = s;
-                },
-                3 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    msg.active = (try readLeb128(data, &pos)) != 0;
-                },
-                4 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    msg.uptime_sec = try readLeb128(data, &pos);
-                },
-                5 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    msg.rssi_dbm = omnibuf.wire.decodeZigzag32(@truncate(try readLeb128(data, &pos)));
-                },
-                6 => {
-                    if (wt != 1 or data.len - pos < 8) return error.UnexpectedEof;
-                    msg.cpu_load = @bitCast(mem.readInt(u64, data[pos..][0..8], .little));
-                    pos += 8;
-                },
-                7 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const s = try readLenSlicePb(data, &pos);
-                    if (!omnibuf.wire.isValidUtf8(s)) return error.InvalidUtf8;
-                    try tags_list.append(allocator, s);
-                },
-                8 => {
-                    if (wt == 2) {
-                        const pbody = try readLenSlicePb(data, &pos);
-                        var pp: usize = 0;
-                        while (pp < pbody.len) {
-                            try prefixes_list.append(allocator, @truncate(try readLeb128(pbody, &pp)));
-                        }
-                    } else if (wt == 0) {
-                        try prefixes_list.append(allocator, @truncate(try readLeb128(data, &pos)));
-                    } else {
-                        return error.InvalidWireType;
-                    }
-                },
-                9 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const lbody = try readLenSlicePb(data, &pos);
-                    try decodeLocationBorrowed(lbody, &msg.location);
-                },
-                10 => {
-                    if (wt != 2) return error.InvalidWireType;
-                    const nbody = try readLenSlicePb(data, &pos);
-                    try neighbors_list.append(allocator, try decodeNeighborBorrowed(nbody));
-                },
-                11 => {
-                    if (wt != 0) return error.InvalidWireType;
-                    msg.sequence = try readLeb128(data, &pos);
-                },
-                else => return error.InvalidTag,
-            }
-        }
-
-        msg.tags = try tags_list.toOwnedSlice(allocator);
-        msg.prefixes = try prefixes_list.toOwnedSlice(allocator);
-        msg.neighbors = try neighbors_list.toOwnedSlice(allocator);
-        return msg;
-    }
-};
+inline fn digestPbPeerLight(p: *const pb.PeerUpdate) u64 {
+    const loc = p.location orelse pb.Location{};
+    return @as(u64, p.asn) ^
+        p.router_id.len ^
+        @as(u64, if (p.active) 1 else 0) ^
+        p.uptime_sec ^
+        @as(u64, @bitCast(@as(i64, p.rssi_dbm))) ^
+        @as(u64, @bitCast(p.cpu_load)) ^
+        p.tags.items.len ^
+        p.prefixes.items.len ^
+        p.neighbors.items.len ^
+        p.sequence ^
+        loc.region.len ^
+        loc.datacenter.len ^
+        loc.city.len ^
+        loc.rack;
+}
 
 // ============================================================================
-// JSON (std.json) Codec
+// Protobuf (zig-protobuf v7.0.0) & JSON (std.json) Helpers
 // ============================================================================
+
+fn encodePbOwned(allocator: Allocator, scratch_alloc: Allocator, msg: pb.PeerUpdate) ![]u8 {
+    var out: Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try msg.encode(&out.writer, scratch_alloc);
+    return out.toOwnedSlice();
+}
+
+fn encodePbInto(out: *Io.Writer.Allocating, scratch_alloc: Allocator, msg: pb.PeerUpdate) ![]const u8 {
+    out.clearRetainingCapacity();
+    try msg.encode(&out.writer, scratch_alloc);
+    return out.written();
+}
+
+fn decodePb(allocator: Allocator, bytes: []const u8) !pb.PeerUpdate {
+    var reader: Io.Reader = .fixed(bytes);
+    return pb.PeerUpdate.decode(&reader, allocator);
+}
 
 fn encodePeerJson(allocator: Allocator, msg: *const PeerUpdate) ![]u8 {
     var out: Io.Writer.Allocating = .init(allocator);
@@ -733,7 +500,7 @@ pub fn main(init: std.process.Init) !void {
 
     const args = try init.minimal.args.toSlice(arena);
     var smoke = false;
-    var out_path: []const u8 = "testdata/benchmarks.json";
+    var out_path: []const u8 = "../testdata/benchmarks.json";
     for (args[1..]) |arg| {
         if (mem.eql(u8, arg, "--smoke")) {
             smoke = true;
@@ -748,11 +515,13 @@ pub fn main(init: std.process.Init) !void {
 
     // 1. Build sample fixtures
     const sample = createSamplePeerUpdate();
+    const pb_sample = try toPbPeerUpdate(arena, &sample);
     const expected_sample_cs = computePeerChecksum(&sample);
+    if (computePbPeerChecksum(&pb_sample) != expected_sample_cs) return error.ChecksumMismatch;
 
     const omni_bytes = try omnibuf.marshal(gpa, sample);
     defer gpa.free(omni_bytes);
-    const pb_bytes = try pb_leb128.encodePeerUpdate(gpa, &sample);
+    const pb_bytes = try encodePbOwned(gpa, arena, pb_sample);
     defer gpa.free(pb_bytes);
     const json_bytes = try encodePeerJson(gpa, &sample);
     defer gpa.free(json_bytes);
@@ -777,9 +546,8 @@ pub fn main(init: std.process.Init) !void {
         const d1_leaky = try omnibuf.unmarshalBorrowedLeaky(verify_arena.allocator(), PeerUpdate, omni_bytes);
         if (computePeerChecksum(&d1_leaky) != expected_sample_cs) return error.ChecksumMismatch;
 
-        var d2 = try pb_leb128.decodePeerUpdate(gpa, pb_bytes);
-        defer omnibuf.deinitBorrowed(gpa, &d2);
-        if (computePeerChecksum(&d2) != expected_sample_cs) return error.ChecksumMismatch;
+        const d2 = try decodePb(verify_arena.allocator(), pb_bytes);
+        if (computePbPeerChecksum(&d2) != expected_sample_cs) return error.ChecksumMismatch;
 
         const d3 = try std.json.parseFromSlice(PeerUpdate, gpa, json_bytes, .{});
         defer d3.deinit();
@@ -796,23 +564,25 @@ pub fn main(init: std.process.Init) !void {
     var shifted_sample = sample;
     shifted_sample.location.datacenter = big_dc;
     shifted_sample.neighbors = &shifted_neighbors;
+    const pb_shifted_sample = try toPbPeerUpdate(arena, &shifted_sample);
     const expected_shifted_cs = computePeerChecksum(&shifted_sample);
 
     const shifted_omni = try omnibuf.marshal(gpa, shifted_sample);
     defer gpa.free(shifted_omni);
-    const shifted_pb = try pb_leb128.encodePeerUpdate(gpa, &shifted_sample);
+    const shifted_pb = try encodePbOwned(gpa, arena, pb_shifted_sample);
     defer gpa.free(shifted_pb);
     const shifted_json = try encodePeerJson(gpa, &shifted_sample);
     defer gpa.free(shifted_json);
 
     {
-        var s1 = try omnibuf.unmarshalBorrowed(gpa, PeerUpdate, shifted_omni);
-        defer omnibuf.deinitBorrowed(gpa, &s1);
+        var verify_arena = std.heap.ArenaAllocator.init(gpa);
+        defer verify_arena.deinit();
+
+        const s1 = try omnibuf.unmarshalBorrowedLeaky(verify_arena.allocator(), PeerUpdate, shifted_omni);
         if (computePeerChecksum(&s1) != expected_shifted_cs) return error.ChecksumMismatch;
 
-        var s2 = try pb_leb128.decodePeerUpdate(gpa, shifted_pb);
-        defer omnibuf.deinitBorrowed(gpa, &s2);
-        if (computePeerChecksum(&s2) != expected_shifted_cs) return error.ChecksumMismatch;
+        const s2 = try decodePb(verify_arena.allocator(), shifted_pb);
+        if (computePbPeerChecksum(&s2) != expected_shifted_cs) return error.ChecksumMismatch;
 
         const s3 = try std.json.parseFromSlice(PeerUpdate, gpa, shifted_json, .{});
         defer s3.deinit();
@@ -826,10 +596,11 @@ pub fn main(init: std.process.Init) !void {
     }
     var routing_32 = sample;
     routing_32.neighbors = neighbors_32;
+    const pb_routing_32 = try toPbPeerUpdate(arena, &routing_32);
 
     const routing_32_omni = try omnibuf.marshal(gpa, routing_32);
     defer gpa.free(routing_32_omni);
-    const routing_32_pb = try pb_leb128.encodePeerUpdate(gpa, &routing_32);
+    const routing_32_pb = try encodePbOwned(gpa, arena, pb_routing_32);
     defer gpa.free(routing_32_pb);
     const routing_32_json = try encodePeerJson(gpa, &routing_32);
     defer gpa.free(routing_32_json);
@@ -838,7 +609,7 @@ pub fn main(init: std.process.Init) !void {
     expected_grown.location.datacenter = big_dc;
     const expected_grown_cs = computePeerChecksum(&expected_grown);
 
-    // Upfront verification for mutate_sequence and mutate_embedded_grow
+    // Upfront verification for mutate_embedded_grow
     const grown_omni_bytes_len: usize = blk: {
         const view = omnibuf.Opaque.init(routing_32_omni);
         const loc_view = view.getSubMsg(9) orelse return error.MissingField;
@@ -867,11 +638,14 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const grown_pb_bytes_len: usize = blk: {
-        var gp = try pb_leb128.decodePeerUpdate(gpa, routing_32_pb);
-        defer omnibuf.deinitBorrowed(gpa, &gp);
-        gp.location.datacenter = big_dc;
-        const enc = try pb_leb128.encodePeerUpdate(gpa, &gp);
+        var verify_arena = std.heap.ArenaAllocator.init(gpa);
+        defer verify_arena.deinit();
+        var gp = try decodePb(verify_arena.allocator(), routing_32_pb);
+        gp.location.?.datacenter = big_dc;
+        const enc = try encodePbOwned(gpa, verify_arena.allocator(), gp);
         defer gpa.free(enc);
+        const check = try decodePb(verify_arena.allocator(), enc);
+        if (computePbPeerChecksum(&check) != expected_grown_cs) return error.ChecksumMismatch;
         break :blk enc.len;
     };
 
@@ -907,14 +681,20 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
 
     const EncodeBufCtx = struct { alloc: Allocator, buf: *std.ArrayList(u8), msg: *const PeerUpdate };
+    const EncodePbCtx = struct { writer: *Io.Writer.Allocating, arena: *std.heap.ArenaAllocator, msg: *const pb.PeerUpdate };
     const EncodeJsonCtx = struct { writer: *Io.Writer.Allocating, msg: *const PeerUpdate };
     const DecodeArenaCtx = struct { arena: *std.heap.ArenaAllocator, bytes: []const u8 };
     const DecodeCtx = struct { alloc: Allocator, bytes: []const u8 };
+    const MutateArenaCtx = struct { alloc: Allocator, arena: *std.heap.ArenaAllocator, bytes: []const u8 };
     const GrowCtx = struct { alloc: Allocator, bytes: []const u8, dc: []const u8 };
+    const GrowArenaCtx = struct { alloc: Allocator, arena: *std.heap.ArenaAllocator, bytes: []const u8, dc: []const u8 };
 
     var enc_buf: std.ArrayList(u8) = .empty;
     defer enc_buf.deinit(gpa);
     try enc_buf.ensureTotalCapacity(gpa, 1024);
+
+    var pb_writer: Io.Writer.Allocating = .init(gpa);
+    defer pb_writer.deinit();
 
     var json_writer: Io.Writer.Allocating = .init(gpa);
     defer json_writer.deinit();
@@ -922,7 +702,7 @@ pub fn main(init: std.process.Init) !void {
     var dec_arena = std.heap.ArenaAllocator.init(gpa);
     defer dec_arena.deinit();
 
-    // Category 1: encode (symmetrical reusable output buffer across all codecs)
+    // Category 1: encode (symmetrical reusable output buffers & arena scratch across all codecs)
     var enc_rows = [_]BenchRow{
         try runBench(io, smoke, "OmniBuf (Zig Comptime)", struct {
             fn f(c: EncodeBufCtx) !usize {
@@ -930,12 +710,13 @@ pub fn main(init: std.process.Init) !void {
                 return b.len;
             }
         }.f, EncodeBufCtx{ .alloc = gpa, .buf = &enc_buf, .msg = &sample }, true, true, omni_bytes.len),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
-            fn f(c: EncodeBufCtx) !usize {
-                const b = try pb_leb128.encodePeerUpdateInto(c.alloc, c.buf, c.msg);
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
+            fn f(c: EncodePbCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                const b = try encodePbInto(c.writer, c.arena.allocator(), c.msg.*);
                 return b.len;
             }
-        }.f, EncodeBufCtx{ .alloc = gpa, .buf = &enc_buf, .msg = &sample }, false, false, pb_bytes.len),
+        }.f, EncodePbCtx{ .writer = &pb_writer, .arena = &dec_arena, .msg = &pb_sample }, false, false, pb_bytes.len),
         try runBench(io, smoke, "JSON (std.json)", struct {
             fn f(c: EncodeJsonCtx) !usize {
                 const b = try encodePeerJsonInto(c.writer, c.msg);
@@ -955,11 +736,11 @@ pub fn main(init: std.process.Init) !void {
                 return digestPeerLight(&msg);
             }
         }.f, DecodeArenaCtx{ .arena = &dec_arena, .bytes = omni_bytes }, true, true, null),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
             fn f(c: DecodeArenaCtx) !u64 {
                 defer _ = c.arena.reset(.retain_capacity);
-                const msg = try pb_leb128.decodePeerUpdate(c.arena.allocator(), c.bytes);
-                return digestPeerLight(&msg);
+                const msg = try decodePb(c.arena.allocator(), c.bytes);
+                return digestPbPeerLight(&msg);
             }
         }.f, DecodeArenaCtx{ .arena = &dec_arena, .bytes = pb_bytes }, false, false, null),
         try runBench(io, smoke, "JSON (std.json)", struct {
@@ -984,12 +765,13 @@ pub fn main(init: std.process.Init) !void {
                 return city.len;
             }
         }.f, DecodeCtx{ .alloc = gpa, .bytes = omni_bytes }, true, true, null),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
             fn f(c: DecodeArenaCtx) !usize {
                 defer _ = c.arena.reset(.retain_capacity);
-                const msg = try pb_leb128.decodePeerUpdate(c.arena.allocator(), c.bytes);
-                if (!mem.eql(u8, msg.location.city, "Frankfurt")) return error.UnexpectedValue;
-                return msg.location.city.len;
+                const msg = try decodePb(c.arena.allocator(), c.bytes);
+                const loc = msg.location orelse return error.MissingField;
+                if (!mem.eql(u8, loc.city, "Frankfurt")) return error.UnexpectedValue;
+                return loc.city.len;
             }
         }.f, DecodeArenaCtx{ .arena = &dec_arena, .bytes = pb_bytes }, false, false, null),
         try runBench(io, smoke, "JSON (std.json)", struct {
@@ -1039,33 +821,34 @@ pub fn main(init: std.process.Init) !void {
                 return spliced.len;
             }
         }.f, DecodeCtx{ .alloc = gpa, .bytes = omni_bytes }, true, true, null),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
-            fn f(c: DecodeCtx) !usize {
-                var msg = try pb_leb128.decodePeerUpdate(c.alloc, c.bytes);
-                defer omnibuf.deinitBorrowed(c.alloc, &msg);
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
+            fn f(c: MutateArenaCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                var msg = try decodePb(c.arena.allocator(), c.bytes);
+                const loc = msg.location orelse return error.MissingField;
+                if (!mem.eql(u8, loc.city, "Frankfurt")) return error.UnexpectedValue;
+                msg.sequence += 1;
+                const enc = try encodePbOwned(c.alloc, c.arena.allocator(), msg);
+                defer c.alloc.free(enc);
+                return enc.len;
+            }
+        }.f, MutateArenaCtx{ .alloc = gpa, .arena = &dec_arena, .bytes = pb_bytes }, false, false, null),
+        try runBench(io, smoke, "JSON (std.json)", struct {
+            fn f(c: MutateArenaCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                var msg = try std.json.parseFromSliceLeaky(PeerUpdate, c.arena.allocator(), c.bytes, .{});
                 if (!mem.eql(u8, msg.location.city, "Frankfurt")) return error.UnexpectedValue;
                 msg.sequence += 1;
-                const enc = try pb_leb128.encodePeerUpdate(c.alloc, &msg);
+                const enc = try encodePeerJson(c.alloc, &msg);
                 defer c.alloc.free(enc);
                 return enc.len;
             }
-        }.f, DecodeCtx{ .alloc = gpa, .bytes = pb_bytes }, false, false, null),
-        try runBench(io, smoke, "JSON (std.json)", struct {
-            fn f(c: DecodeCtx) !usize {
-                var parsed = try std.json.parseFromSlice(PeerUpdate, c.alloc, c.bytes, .{});
-                defer parsed.deinit();
-                if (!mem.eql(u8, parsed.value.location.city, "Frankfurt")) return error.UnexpectedValue;
-                parsed.value.sequence += 1;
-                const enc = try encodePeerJson(c.alloc, &parsed.value);
-                defer c.alloc.free(enc);
-                return enc.len;
-            }
-        }.f, DecodeCtx{ .alloc = gpa, .bytes = json_bytes }, false, false, null),
+        }.f, MutateArenaCtx{ .alloc = gpa, .arena = &dec_arena, .bytes = json_bytes }, false, false, null),
     };
     var cat_mutate = BenchCategory{ .id = "mutate_sequence", .title = "Selective Single-Field Mutation", .results = &mutate_rows };
     try sortAndPrintCategory(out, &cat_mutate);
 
-    // Category 5: encode_nested_shift (symmetrical reusable output buffer across all codecs)
+    // Category 5: encode_nested_shift (symmetrical reusable output buffers across all codecs)
     var shift_buf: std.ArrayList(u8) = .empty;
     defer shift_buf.deinit(gpa);
     try shift_buf.ensureTotalCapacity(gpa, 40960);
@@ -1076,12 +859,13 @@ pub fn main(init: std.process.Init) !void {
                 return b.len;
             }
         }.f, EncodeBufCtx{ .alloc = gpa, .buf = &shift_buf, .msg = &shifted_sample }, true, true, shifted_omni.len),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
-            fn f(c: EncodeBufCtx) !usize {
-                const b = try pb_leb128.encodePeerUpdateInto(c.alloc, c.buf, c.msg);
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
+            fn f(c: EncodePbCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                const b = try encodePbInto(c.writer, c.arena.allocator(), c.msg.*);
                 return b.len;
             }
-        }.f, EncodeBufCtx{ .alloc = gpa, .buf = &shift_buf, .msg = &shifted_sample }, false, false, shifted_pb.len),
+        }.f, EncodePbCtx{ .writer = &pb_writer, .arena = &dec_arena, .msg = &pb_shifted_sample }, false, false, shifted_pb.len),
         try runBench(io, smoke, "JSON (std.json)", struct {
             fn f(c: EncodeJsonCtx) !usize {
                 const b = try encodePeerJsonInto(c.writer, c.msg);
@@ -1135,26 +919,28 @@ pub fn main(init: std.process.Init) !void {
                 return spliced.len;
             }
         }.f, GrowCtx{ .alloc = gpa, .bytes = routing_32_omni, .dc = big_dc }, true, true, grown_omni_bytes_len),
-        try runBench(io, smoke, "Protobuf (LEB128 Wire)", struct {
-            fn f(c: GrowCtx) !usize {
-                var msg = try pb_leb128.decodePeerUpdate(c.alloc, c.bytes);
-                defer omnibuf.deinitBorrowed(c.alloc, &msg);
-                msg.location.datacenter = c.dc;
-                const enc = try pb_leb128.encodePeerUpdate(c.alloc, &msg);
+        try runBench(io, smoke, "Protobuf (zig-protobuf)", struct {
+            fn f(c: GrowArenaCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                var msg = try decodePb(c.arena.allocator(), c.bytes);
+                if (msg.location) |*loc| {
+                    loc.datacenter = c.dc;
+                } else return error.MissingField;
+                const enc = try encodePbOwned(c.alloc, c.arena.allocator(), msg);
                 defer c.alloc.free(enc);
                 return enc.len;
             }
-        }.f, GrowCtx{ .alloc = gpa, .bytes = routing_32_pb, .dc = big_dc }, false, false, grown_pb_bytes_len),
+        }.f, GrowArenaCtx{ .alloc = gpa, .arena = &dec_arena, .bytes = routing_32_pb, .dc = big_dc }, false, false, grown_pb_bytes_len),
         try runBench(io, smoke, "JSON (std.json)", struct {
-            fn f(c: GrowCtx) !usize {
-                var parsed = try std.json.parseFromSlice(PeerUpdate, c.alloc, c.bytes, .{});
-                defer parsed.deinit();
-                parsed.value.location.datacenter = c.dc;
-                const enc = try encodePeerJson(c.alloc, &parsed.value);
+            fn f(c: GrowArenaCtx) !usize {
+                defer _ = c.arena.reset(.retain_capacity);
+                var msg = try std.json.parseFromSliceLeaky(PeerUpdate, c.arena.allocator(), c.bytes, .{});
+                msg.location.datacenter = c.dc;
+                const enc = try encodePeerJson(c.alloc, &msg);
                 defer c.alloc.free(enc);
                 return enc.len;
             }
-        }.f, GrowCtx{ .alloc = gpa, .bytes = routing_32_json, .dc = big_dc }, false, false, grown_json_bytes_len),
+        }.f, GrowArenaCtx{ .alloc = gpa, .arena = &dec_arena, .bytes = routing_32_json, .dc = big_dc }, false, false, grown_json_bytes_len),
     };
     var cat_grow = BenchCategory{ .id = "mutate_embedded_grow", .title = "Embedded Message Growth", .results = &grow_rows };
     try sortAndPrintCategory(out, &cat_grow);

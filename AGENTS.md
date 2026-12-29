@@ -15,11 +15,11 @@ eval "$(mise env)"
 
 - `src/wire.zig`: Wire types (`0..15`), `@ctz` TZCNT prefix-varints, strict UTF-8 validation, ZigZag, and `Field #0` (`SchemaMeta`).
 - `src/encoder.zig` & `src/decoder.zig`: Single-pass container backpatching encoder, zero-alloc `FixedBufferEncoder`, and bounds-checked zero-copy decoder.
-- `src/comptime_codec.zig`: Comptime struct reflection codec (`marshal`, `marshalBuf`, `unmarshal`, `unmarshalBorrowed`).
+- `src/comptime_codec.zig`: Comptime struct reflection codec (`marshal`, `marshalInto`, `marshalBuf`, `unmarshal`, `unmarshalBorrowed`, `unmarshalBorrowedLeaky`).
 - `src/blind.zig`: Schema-less `decodeBlind` and deterministic `decodeBlindJson`.
 - `src/opaque.zig`: Zero-copy `Opaque` header-hop views and in-place field splicing.
 - `src/conformance_main.zig`: Stdin/stdout length-prefixed binary conformance adapter (`blind` and `struct` tiers).
-- `src/bench_main.zig`: Reproducible `PeerUpdate` benchmark runner writing `testdata/benchmarks.json`.
+- `benchmarks/`: Isolated benchmark package (`benchmarks/build.zig.zon` depends on `..` and `Arwalk/zig-protobuf` `v7.0.0`, keeping root `build.zig.zon` zero-dependency) writing `testdata/benchmarks.json`.
 
 ## Wire Format Invariants
 
@@ -39,7 +39,7 @@ just fmt
 just ci
 ```
 
-`just ci` executes `zig fmt --check .`, builds `Debug`/`ReleaseSafe`/`ReleaseFast`, runs all 21 leak-checked unit tests in `Debug` and `ReleaseFast`, and runs all 482 cross-language conformance cases (`0 skipped, 0 failed`).
+`just ci` executes `zig fmt --check .`, builds `Debug`/`ReleaseSafe`/`ReleaseFast`, runs all 27 leak-checked unit tests in `Debug` and `ReleaseFast`, and runs all 482 cross-language conformance cases (`0 skipped, 0 failed`).
 
 ## Documentation & Copy Style
 

@@ -1,4 +1,8 @@
 .zig-cache/
 zig-out/
+zig-pkg/
+benchmarks/.zig-cache/
+benchmarks/zig-out/
+benchmarks/zig-pkg/
 dist/
 .DS_Store
