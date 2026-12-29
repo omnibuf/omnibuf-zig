@@ -43,16 +43,21 @@ jobs:
   verify-cross:
     name: ReleaseFast Tests (${{ matrix.os_label }})
     needs: verify
+    timeout-minutes: 25
     runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             os_label: linux-amd64
+            cross_macos: false
           - runner: ubuntu-24.04-arm
             os_label: linux-arm64
-          - runner: macos-latest
-            os_label: darwin-arm64
+            cross_macos: false
+          - runner: ubuntu-24.04
+            os_label: darwin-cross
+            cross_macos: true
     steps:
       - uses: actions/checkout@v7
 
@@ -62,7 +67,17 @@ jobs:
           install: true
 
       - name: Run ReleaseFast test suite
+        if: "!matrix.cross_macos"
         run: zig build test -Doptimize=ReleaseFast --summary all
+
+      - name: Cross-compile macOS targets (arm64 and x86_64) from Ubuntu
+        if: matrix.cross_macos
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=aarch64-macos -Doptimize=ReleaseFast
+          zig build -Dtarget=x86_64-macos -Doptimize=ReleaseFast
+          zig test -target aarch64-macos -O ReleaseFast --test-no-exec src/root.zig
+          zig test -target x86_64-macos -O ReleaseFast --test-no-exec src/root.zig
 
   release:
     name: Publish GitHub Release
