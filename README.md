@@ -13,7 +13,7 @@ Pure Zig implementation of [OmniBuf Wire Specification v1 DRAFT-1](https://omnib
 Fetch `omnibuf` into `build.zig.zon` with the Zig package manager:
 
 ```bash
-zig fetch --save https://github.com/omnibuf/omnibuf-zig/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/omnibuf/omnibuf-zig/releases/latest/download/omnibuf-zig.tar.gz
 ```
 
 Then wire the `"omnibuf"` module in `build.zig`:
